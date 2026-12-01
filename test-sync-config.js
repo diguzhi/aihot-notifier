@@ -1,0 +1,330 @@
+/**
+ * 配置同步模块与后台联动单元测试
+ * 运行: node test-sync-config.js
+ */
+
+const fs = require('fs');
+const vm = require('vm');
+const syncConfig = require('./sync-config.js');
+const watchRulesApi = require('./watch-rules.js');
+
+let passed = 0;
+let failed = 0;
+
+function assert(condition, msg) {
+  if (condition) {
+    passed++;
+    console.log(`  ✓ ${msg}`);
+  } else {
+    failed++;
+    console.log(`  ✗ ${msg}`);
+  }
+}
+
+function createMemoryStorageArea(initial = {}) {
+  const store = { ...initial };
+  return {
+    _store: store,
+    async get(keys) {
+      if (keys == null) return { ...store };
+      if (typeof keys === 'string') {
+        return Object.prototype.hasOwnProperty.call(store, keys) ? { [keys]: store[keys] } : {};
+      }
+      if (Array.isArray(keys)) {
+        const out = {};
+        keys.forEach(k => {
+          if (Object.prototype.hasOwnProperty.call(store, k)) out[k] = store[k];
+        });
+        return out;
+      }
+      const out = {};
+      Object.keys(keys).forEach(k => {
+        out[k] = Object.prototype.hasOwnProperty.call(store, k) ? store[k] : keys[k];
+      });
+      return out;
+    },
+    async set(obj) {
+      Object.assign(store, obj);
+    },
+    async remove(keys) {
+      const list = Array.isArray(keys) ? keys : [keys];
+      list.forEach(k => { delete store[k]; });
+    }
+  };
+}
+
+function loadBackgroundWithSync(initialLocal = {}, initialSync = {}) {
+  const localArea = createMemoryStorageArea(initialLocal);
+  const syncArea = createMemoryStorageArea(initialSync);
+  const alarms = new Map();
+  let badgeText = '';
+  const storageListeners = [];
+  const messageListeners = [];
+
+  const chromeMock = {
+    storage: {
+      local: localArea,
+      sync: syncArea,
+      onChanged: {
+        addListener(fn) { storageListeners.push(fn); }
+      }
+    },
+    alarms: {
+      async clear(name) { alarms.delete(name); },
+      async create(name, info) { alarms.set(name, info); },
+      onAlarm: { addListener() {} }
+    },
+    action: {
+      async setBadgeText({ text }) { badgeText = text; },
+      async setBadgeBackgroundColor() {}
+    },
+    notifications: {
+      create(_id, _opts, cb) { if (cb) cb(); },
+      onClicked: { addListener() {} },
+      onClosed: { addListener() {} }
+    },
+    tabs: {
+      async create() { return { id: 1 }; }
+    },
+    runtime: {
+      getManifest() { return { version: '1.3.0' }; },
+      onInstalled: { addListener() {} },
+      onStartup: { addListener() {} },
+      onMessage: { addListener(fn) { messageListeners.push(fn); } }
+    }
+  };
+
+  const sandbox = {
+    chrome: chromeMock,
+    console: { log() {}, warn() {}, error() {} },
+    setTimeout,
+    clearTimeout,
+    Date,
+    URL,
+    TextEncoder,
+    Buffer,
+    fetch: async () => ({
+      ok: true,
+      status: 200,
+      headers: { get: () => null },
+      json: async () => ({ items: [], page: { hasMore: false, nextCursor: null } })
+    }),
+    importScripts(...files) {
+      files.forEach(file => {
+        const code = fs.readFileSync(file, 'utf8');
+        vm.runInContext(code, ctx, { filename: file });
+      });
+    },
+    module: { exports: {} },
+    exports: {}
+  };
+  sandbox.globalThis = sandbox;
+  sandbox.self = sandbox;
+  const ctx = vm.createContext(sandbox);
+  const bgCode = fs.readFileSync('background.js', 'utf8');
+  vm.runInContext(bgCode, ctx, { filename: 'background.js' });
+
+  return {
+    bg: sandbox.module.exports,
+    localArea,
+    syncArea,
+    alarms,
+    getBadgeText: () => badgeText,
+    storageListeners,
+    messageListeners
+  };
+}
+
+async function runTests() {
+  console.log('\n[1. 快照白名单与归一化]');
+  const snapshot = syncConfig.buildConfigSnapshot({
+    enabled: false,
+    interval: 1,
+    feedMode: 'invalid-mode',
+    watchOnly: true,
+    historyDays: 99,
+    openPositionMode: 'bad',
+    theme: 'unknown',
+    fontFamily: 'noto-sans',
+    fontSize: 'default',
+    watchRules: [
+      { id: 'r1', source: '公众号', author: '数字生命卡兹克', keywords: ['Claude', 'claude'], enabled: true },
+      { id: 'r2', source: '', author: '', keywords: [] }
+    ],
+    history: [{ id: 'should-not-sync' }],
+    readIds: ['should-not-sync'],
+    apiFingerprintEtags: { a: 'b' }
+  }, { updatedAt: '2026-12-01T02:00:00.000Z', clientVersion: '1.3.0' });
+
+  assert(snapshot.schemaVersion === 1, '快照包含 schemaVersion=1');
+  assert(Object.keys(snapshot.settings).length === 10, '快照严格白名单 10 个配置键');
+  assert(!('history' in snapshot.settings) && !('readIds' in snapshot.settings), '快照不包含 history 或 readIds');
+  assert(snapshot.settings.enabled === false, '保留 enabled=false');
+  assert(snapshot.settings.interval === 2, '过小 interval 归一化到最小值 2');
+  assert(snapshot.settings.feedMode === 'all', '非法 feedMode 回退为 all');
+  assert(snapshot.settings.watchOnly === true, '保留 watchOnly=true');
+  assert(snapshot.settings.historyDays === 7, '过大 historyDays 归一化到 7');
+  assert(snapshot.settings.openPositionMode === 'free', '非法 openPositionMode 回退为 free');
+  assert(snapshot.settings.theme === 'dark', '非法 theme 回退为 dark');
+  assert(snapshot.settings.fontFamily === 'system', '旧字体 noto-sans 迁移为 system');
+  assert(snapshot.settings.fontSize === 'medium', '别名 default 归一化为 medium');
+  assert(snapshot.settings.watchRules.length === 1, '空条件特关规则被归一化过滤');
+
+  console.log('\n[2. JSON 快照解析与容错]');
+  assert(!syncConfig.parseConfigSnapshot('{bad json').ok, '非法 JSON 返回校验失败');
+  assert(!syncConfig.parseConfigSnapshot({ settings: { theme: 'dark' } }).ok, '缺少 schemaVersion 返回校验失败');
+  assert(!syncConfig.parseConfigSnapshot({ schemaVersion: 1, settings: { foo: 1 } }).ok, '无已知配置项返回校验失败');
+  const futureParsed = syncConfig.parseConfigSnapshot(JSON.stringify({
+    schemaVersion: 2,
+    updatedAt: '2026-12-01T03:00:00.000Z',
+    settings: { theme: 'slate-night', interval: 15 }
+  }));
+  assert(futureParsed.ok && Boolean(futureParsed.warning), '更高 schemaVersion 兼容解析并给出提示');
+  assert(futureParsed.snapshot.settings.theme === 'slate-night' && futureParsed.snapshot.settings.interval === 15, '高版本已知字段正确解析');
+
+  console.log('\n[3. 内容哈希与默认态判定]');
+  const hashA = syncConfig.computeSettingsHash({ theme: 'slate-night', interval: 15 });
+  const hashB = syncConfig.computeSettingsHash({ interval: 15, theme: 'slate-night', extraIgnored: 123 });
+  assert(hashA === hashB, '相同配置无论键顺序与无关字段均产生一致哈希');
+  assert(!syncConfig.hasCustomSettings({}), '空存储判定为非自定义配置');
+  assert(!syncConfig.hasCustomSettings(syncConfig.DEFAULT_SYNC_CONFIG), '全默认值判定为非自定义配置');
+  assert(syncConfig.hasCustomSettings({ theme: 'green-dark' }), '修改任意项判定为自定义配置');
+
+  console.log('\n[4. chrome-sync 分片、回收与配额保护]');
+  const syncStorage = createMemoryStorageArea();
+  const chromeProvider = syncConfig.createChromeSyncProvider(syncStorage);
+  const status = await chromeProvider.getStatus();
+  assert(status.available && status.connected, 'chrome-sync 状态可用');
+
+  const bigRules = [];
+  for (let i = 0; i < 120; i++) {
+    bigRules.push({
+      id: `rule-${i}`,
+      source: '公众号',
+      author: `作者名称🚀_${i}`,
+      keywords: [`人工智能前沿动态_${i}`, `模型发布解读_${i}`, `开源框架评测_${i}`],
+      enabled: true
+    });
+  }
+  const bigSnapshot = syncConfig.buildConfigSnapshot({ theme: 'chrome-dark', watchRules: bigRules }, { updatedAt: '2026-12-01T04:00:00.000Z' });
+  const pushedBig = await chromeProvider.push(bigSnapshot);
+  assert(pushedBig.chunkCount > 1, `大数据量自动分片写入（${pushedBig.chunkCount} 片）`);
+  const pulledBig = await chromeProvider.pull();
+  assert(pulledBig && pulledBig.snapshot.settings.watchRules.length === 120, '多分片含多字节中文与 Emoji 完整还原');
+  assert(pulledBig.snapshot.settings.watchRules[10].author === '作者名称🚀_10', '分片边界未破坏多字节字符');
+
+  const smallSnapshot = syncConfig.buildConfigSnapshot({ theme: 'dark', watchRules: [] }, { updatedAt: '2026-12-01T05:00:00.000Z' });
+  const pushedSmall = await chromeProvider.push(smallSnapshot);
+  assert(pushedSmall.chunkCount === 1, '配置缩小后回到单分片');
+  assert(!(`${syncConfig.SYNC_CHUNK_PREFIX}1` in syncStorage._store), '缩容后自动清理多余旧分片');
+
+  // Corrupt missing chunk test
+  syncStorage._store[syncConfig.SYNC_META_KEY] = { ...syncStorage._store[syncConfig.SYNC_META_KEY], chunkCount: 3 };
+  const brokenPull = await chromeProvider.pull();
+  assert(brokenPull === null, '分片缺失时安全返回 null，不损坏本地配置');
+
+  // Quota exceeded test (> 64KB)
+  const hugeRules = [];
+  for (let i = 0; i < 600; i++) {
+    hugeRules.push({
+      id: `huge-${i}`,
+      source: '公众号',
+      author: `超长作者名称用于触发上限_${i}`,
+      keywords: [`超长关键词内容测试配额保护机制_${i}`, `第二段超长关键词内容测试_${i}`],
+      enabled: true
+    });
+  }
+  let quotaError = null;
+  try {
+    await chromeProvider.push(syncConfig.buildConfigSnapshot({ watchRules: hugeRules }));
+  } catch (e) {
+    quotaError = e;
+  }
+  assert(quotaError && quotaError.code === 'QUOTA_EXCEEDED', '超过 64KB 上限时抛出 QUOTA_EXCEEDED');
+
+  console.log('\n[5. 首次同步决策与扩展注册表]');
+  assert(
+    syncConfig.resolveInitialSyncAction({ localRaw: { theme: 'slate-night' }, remoteSnapshot: null }).action === 'push',
+    '1.3.0 老用户升级（本地有配置、云端为空）→ push'
+  );
+  assert(
+    syncConfig.resolveInitialSyncAction({ localRaw: {}, remoteSnapshot: smallSnapshot }).action === 'noop',
+    '本地为空且云端为默认配置 → noop'
+  );
+  const remoteCustom = syncConfig.buildConfigSnapshot({ theme: 'slate-night' }, { updatedAt: '2026-12-01T06:00:00.000Z' });
+  assert(
+    syncConfig.resolveInitialSyncAction({ localRaw: {}, remoteSnapshot: remoteCustom }).action === 'pull',
+    '新设备首次安装（本地默认、云端有自定义配置）→ pull'
+  );
+  assert(
+    syncConfig.resolveInitialSyncAction({
+      localRaw: { theme: 'green-dark' },
+      localUpdatedAt: '2026-12-01T07:00:00.000Z',
+      remoteSnapshot: remoteCustom
+    }).action === 'push',
+    '双端冲突时本地更新更晚 → push'
+  );
+  assert(
+    syncConfig.resolveInitialSyncAction({
+      localRaw: { theme: 'green-dark' },
+      localUpdatedAt: '2026-12-01T05:00:00.000Z',
+      remoteSnapshot: remoteCustom
+    }).action === 'pull',
+    '双端冲突时远端更新更晚 → pull'
+  );
+
+  const registry = syncConfig.createProviderRegistry([chromeProvider]);
+  registry.register({ id: 'google-drive', label: 'Google Drive', requiresAuth: true });
+  assert(registry.list().length === 2 && Boolean(registry.get('google-drive')), 'SyncProvider 注册表支持后续平滑扩展新 Provider');
+
+  console.log('\n[6. 真实 background.js 联动验证]');
+  const remoteSeedStorage = createMemoryStorageArea();
+  const seedProvider = syncConfig.createChromeSyncProvider(remoteSeedStorage);
+  await seedProvider.push(syncConfig.buildConfigSnapshot({
+    theme: 'slate-night',
+    interval: 15,
+    watchOnly: true,
+    watchRules: [{ id: 'w1', source: 'X', author: 'Kling_ai', keywords: [], enabled: true }]
+  }, { updatedAt: '2026-12-01T08:00:00.000Z' }));
+
+  const env = loadBackgroundWithSync({
+    history: [{ id: 'item-1', title: 'Kling Update', summary: 'test', source: 'X：Kling_ai', url: 'https://example.com/1', time: new Date().toISOString(), discoveredAt: new Date().toISOString() }],
+    readIds: ['read-keep-1']
+  }, remoteSeedStorage._store);
+
+  const rec = await env.bg.reconcileConfigSyncForTest();
+  assert(rec.ok && rec.action === 'pull', '后台启动对账自动拉取云端配置');
+  assert(env.localArea._store.theme === 'slate-night' && env.localArea._store.interval === 15, '云端主题与轮询间隔已写入本地');
+  assert(env.localArea._store.history.length === 1 && env.localArea._store.readIds[0] === 'read-keep-1', '拉取云端配置不清空本地 history 与 readIds');
+  assert(env.alarms.get('aihot-poll')?.periodInMinutes === 15, 'interval 变更自动重建后台轮询 alarm');
+  assert(env.getBadgeText() === '1', 'watchOnly 与 watchRules 联动更新角标');
+
+  // Echo loop prevention: immediate push after pull must be skipped
+  const echoPush = await env.bg.pushLocalConfigToSyncForTest();
+  assert(echoPush.ok && echoPush.skipped && echoPush.reason === 'unchanged', '远端拉取应用后内容哈希一致，跳过回推防止回环');
+
+  // Import invalid JSON does not corrupt local config
+  const badImport = await env.bg.importConfigSnapshotForTest('not-json');
+  assert(!badImport.ok && env.localArea._store.theme === 'slate-night', '导入非法 JSON 报错且不改动本地配置');
+
+  // Import valid JSON updates local & pushes to sync
+  const validImportJson = JSON.stringify(syncConfig.buildConfigSnapshot({
+    theme: 'green-dark',
+    interval: 30,
+    fontSize: 'large',
+    watchRules: []
+  }, { updatedAt: '2026-12-01T09:00:00.000Z' }));
+  const goodImport = await env.bg.importConfigSnapshotForTest(validImportJson);
+  assert(goodImport.ok && env.localArea._store.theme === 'green-dark' && env.localArea._store.interval === 30, '导入合法 JSON 正确更新本地配置');
+  assert(env.alarms.get('aihot-poll')?.periodInMinutes === 30, '导入新 interval 后同步重建 alarm');
+  const afterImportRemote = await syncConfig.createChromeSyncProvider(env.syncArea).pull();
+  assert(afterImportRemote && afterImportRemote.snapshot.settings.theme === 'green-dark', '导入成功后同步推送到 chrome.storage.sync');
+
+  console.log(`\n总计: ${passed} 通过, ${failed} 失败`);
+  if (failed > 0) process.exit(1);
+}
+
+runTests().catch(err => {
+  console.error(err);
+  process.exit(1);
+});

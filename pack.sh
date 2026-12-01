@@ -7,6 +7,7 @@ zip -r aihot-notifier.zip \
   background.js \
   feed-state.js \
   watch-rules.js \
+  sync-config.js \
   popup.html \
   popup-log.js \
   popup-boot.js \

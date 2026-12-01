@@ -266,6 +266,7 @@ assert(/<details class="setting-group" data-setting-group="general">[\s\S]*?<sum
 assert(/<details class="setting-group" data-setting-group="appearance">[\s\S]*?<summary class="setting-group-title">外观<\/summary>[\s\S]*?id="theme"[\s\S]*?id="fontFamily"[\s\S]*?id="fontSize"[\s\S]*?<\/details>/.test(popupHtml), '外观分组默认收起且只包含视觉设置');
 assert(/<details class="setting-group watch-settings" data-setting-group="watch">[\s\S]*?<summary class="setting-group-title">特关<\/summary>[\s\S]*?id="watchRulesList"/.test(popupHtml), '特关分组默认收起并包含规则列表');
 assert(/<details class="setting-group setting-group-debug" data-setting-group="debug">[\s\S]*?<summary class="setting-group-title">调试<\/summary>[\s\S]*?id="copyLogs"[\s\S]*?拷贝/.test(popupHtml), '调试入口位于独立分组并使用拷贝文案');
+assert(/<details class="setting-group" data-setting-group="sync">[\s\S]*?<summary class="setting-group-title">同步<\/summary>[\s\S]*?id="browserSyncEnabled"[\s\S]*?id="exportConfig"[\s\S]*?id="importConfig"/.test(popupHtml), '同步分组默认收起并包含浏览器同步开关与配置导入导出');
 assert(/settingGroups\.forEach\(group => \{[\s\S]*?group\.addEventListener\('toggle'/.test(popupJs), '设置分组支持互斥展开');
 assert(/group\.dataset\.settingGroup\s*===\s*'watch'[\s\S]*requestAnimationFrame\(updateWatchRulesScrollHint\)/.test(popupJs), '首次展开特关分组后重新计算规则列表渐隐状态');
 const settingsInnerRule = popupHtml.match(/\.settings-inner\s*{([\s\S]*?)}/i)?.[1] || '';

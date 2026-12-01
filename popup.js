@@ -32,6 +32,12 @@ const settingsPanel = document.getElementById('settingsPanel');
 const settingsInnerEl = settingsPanel.querySelector('.settings-inner');
 const historyList = document.getElementById('historyList');
 const watchRulesList = document.getElementById('watchRulesList');
+const browserSyncEnabledEl = document.getElementById('browserSyncEnabled');
+const syncStatusTextEl = document.getElementById('syncStatusText');
+const exportConfigBtn = document.getElementById('exportConfig');
+const importConfigBtn = document.getElementById('importConfig');
+const importConfigFileEl = document.getElementById('importConfigFile');
+const syncConfigApi = globalThis.SyncConfig || {};
 const watchSourceEl = document.getElementById('watchSource');
 const watchAuthorEl = document.getElementById('watchAuthor');
 const watchKeywordsEl = document.getElementById('watchKeywords');
@@ -890,6 +896,7 @@ function applyConfig(data, options = {}) {
   historyDaysEl.value = String(days);
   watchOnlyEl.checked = data.watchOnly === true;
   renderWatchRules(data.watchRules || []);
+  if (Object.prototype.hasOwnProperty.call(data, 'configSyncState')) renderSyncState(data.configSyncState);
 }
 
 function applyRenderPosition(data, options = {}) {
@@ -1239,7 +1246,7 @@ const POPUP_HISTORY_STORAGE_KEYS = [
 
 const POPUP_INITIAL_STORAGE_KEYS = [
   'enabled', 'interval', 'feedMode', 'theme', 'fontFamily', 'fontSize', 'openPositionMode', 'historyDays',
-  'history', 'readIds', 'readAllBefore', 'readAllBeforeByMode', 'watchRules', 'watchOnly'
+  'history', 'readIds', 'readAllBefore', 'readAllBeforeByMode', 'watchRules', 'watchOnly', 'configSyncState'
 ];
 
 const historyLoadController = createLatestWinsLoadController({
@@ -1491,6 +1498,142 @@ settingGroups.forEach(group => {
 
 if (settingsInnerEl) {
   settingsInnerEl.addEventListener('scroll', updateSettingsScrollHint, { passive: true });
+}
+
+function formatSyncTimeLabel(iso) {
+  if (!iso) return '';
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return '';
+  const pad = n => String(n).padStart(2, '0');
+  return `${pad(date.getMonth() + 1)}/${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`;
+}
+
+function renderSyncState(rawState) {
+  const normalizeState = syncConfigApi.normalizeSyncState || (s => ({ enabled: s?.enabled !== false, lastSyncAt: s?.lastSyncAt || '', lastError: s?.lastError || '' }));
+  const state = normalizeState(rawState);
+  if (browserSyncEnabledEl) {
+    browserSyncEnabledEl.checked = state.enabled !== false;
+  }
+  if (!syncStatusTextEl) return;
+  syncStatusTextEl.classList.toggle('is-error', Boolean(state.lastError));
+  if (!state.enabled) {
+    syncStatusTextEl.textContent = '已关闭浏览器同步，配置仅保存在本地';
+    return;
+  }
+  if (state.lastError) {
+    syncStatusTextEl.textContent = `同步失败：${state.lastError}`;
+    return;
+  }
+  const timeLabel = formatSyncTimeLabel(state.lastSyncAt);
+  syncStatusTextEl.textContent = timeLabel
+    ? `已同步 · ${timeLabel}`
+    : '自动同步到当前浏览器账号';
+}
+
+function flashMiniButtonLabel(button, label, fallbackLabel) {
+  if (!button) return;
+  button.textContent = label;
+  setTimeout(() => { button.textContent = fallbackLabel; }, 1500);
+}
+
+if (browserSyncEnabledEl) {
+  browserSyncEnabledEl.addEventListener('change', async () => {
+    const nextEnabled = browserSyncEnabledEl.checked;
+    try {
+      const response = await chrome.runtime.sendMessage({ type: 'setBrowserSyncEnabled', enabled: nextEnabled });
+      if (!response || !response.ok) throw new Error(response?.error || '同步设置保存失败');
+      renderSyncState(response.syncState);
+      showPopupStatus('');
+    } catch (_e) {
+      browserSyncEnabledEl.checked = !nextEnabled;
+      showPopupStatus('更新同步设置失败，请重试。');
+    }
+  });
+}
+
+if (exportConfigBtn) {
+  exportConfigBtn.addEventListener('click', async () => {
+    try {
+      const keys = syncConfigApi.SYNC_CONFIG_KEYS || [
+        'enabled', 'interval', 'feedMode', 'watchOnly', 'historyDays',
+        'openPositionMode', 'theme', 'fontFamily', 'fontSize', 'watchRules'
+      ];
+      const data = await chrome.storage.local.get(keys);
+      const clientVersion = chrome.runtime.getManifest?.().version || '';
+      const snapshot = typeof syncConfigApi.buildConfigSnapshot === 'function'
+        ? syncConfigApi.buildConfigSnapshot(data, { clientVersion })
+        : { schemaVersion: 1, updatedAt: new Date().toISOString(), clientVersion, settings: data };
+      const json = JSON.stringify(snapshot, null, 2);
+      const blob = new Blob([json], { type: 'application/json;charset=utf-8' });
+      const url = URL.createObjectURL(blob);
+      const now = new Date();
+      const pad = n => String(n).padStart(2, '0');
+      const filename = `aihot-notifier-config-${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}.json`;
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = filename;
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+      flashMiniButtonLabel(exportConfigBtn, '已导出', '导出');
+      showPopupStatus('');
+    } catch (_e) {
+      flashMiniButtonLabel(exportConfigBtn, '失败', '导出');
+      showPopupStatus('导出配置失败，请重试。');
+    }
+  });
+}
+
+if (importConfigBtn && importConfigFileEl) {
+  importConfigBtn.addEventListener('click', () => {
+    importConfigFileEl.value = '';
+    importConfigFileEl.click();
+  });
+
+  importConfigFileEl.addEventListener('change', async () => {
+    const file = importConfigFileEl.files && importConfigFileEl.files[0];
+    importConfigFileEl.value = '';
+    if (!file) return;
+    try {
+      const text = await file.text();
+      if (typeof syncConfigApi.parseConfigSnapshot === 'function') {
+        const preview = syncConfigApi.parseConfigSnapshot(text);
+        if (!preview.ok) {
+          flashMiniButtonLabel(importConfigBtn, '失败', '导入');
+          showPopupStatus(preview.error || '配置文件无效。');
+          return;
+        }
+      }
+      const response = await chrome.runtime.sendMessage({ type: 'importConfigSnapshot', raw: text });
+      if (!response || !response.ok) {
+        flashMiniButtonLabel(importConfigBtn, '失败', '导入');
+        showPopupStatus(response?.error || '导入配置失败，请检查文件格式。');
+        return;
+      }
+      const nextSettings = response.settings || {};
+      configMutationController.observeCommitted(normalizeConfigSnapshot(nextSettings));
+      feedModeSwitchController.observeCommittedMode(normalizeFeedMode(nextSettings.feedMode));
+      applyConfig({ ...nextSettings, configSyncState: response.syncState });
+      if (nextSettings.openPositionMode === 'unread') clearScrollPosition();
+      flashMiniButtonLabel(importConfigBtn, '已导入', '导入');
+      showPopupStatus(response.syncError ? `配置已导入，但云同步失败：${response.syncError}` : (response.warning || ''));
+      loadHistory(normalizeFeedMode(nextSettings.feedMode), { immediate: true })
+        .catch(() => showPopupStatus('配置已导入，但内容加载失败，请重试。'));
+    } catch (_e) {
+      flashMiniButtonLabel(importConfigBtn, '失败', '导入');
+      showPopupStatus('导入配置失败，请重试。');
+    }
+  });
+}
+
+if (chrome.storage && chrome.storage.onChanged && typeof chrome.storage.onChanged.addListener === 'function') {
+  chrome.storage.onChanged.addListener((changes, areaName) => {
+    if (areaName && areaName !== 'local') return;
+    if (changes && changes.configSyncState) {
+      renderSyncState(changes.configSyncState.newValue);
+    }
+  });
 }
 
 document.getElementById('copyLogs').addEventListener('click', function() {

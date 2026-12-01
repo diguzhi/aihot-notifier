@@ -384,6 +384,24 @@
 
     /* Fixed line boxes keep control heights the same whichever face the font stack resolves to;
        without them YaHei, Segoe UI and Noto Sans SC gave 26, 27 and 28px buttons. */
+    .sync-actions {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+    }
+
+    .sync-status-text {
+      font-size: 11px;
+      line-height: 1.4;
+      color: var(--text-dim);
+      margin-top: -2px;
+      word-break: break-word;
+    }
+
+    .sync-status-text.is-error {
+      color: var(--state-fail);
+    }
+
     .btn-mini {
       font-size: 11px;
       font-family: inherit;
@@ -1403,6 +1421,7 @@
   <script src="popup-boot.js"></script>
   <script src="feed-state.js"></script>
   <script src="watch-rules.js"></script>
+  <script src="sync-config.js"></script>
   <script src="popup-reliability.js"></script>
 </head>
   <body style="width: 420px; min-width: 420px; height: 600px; min-height: 600px; background: var(--bg, #111110); color-scheme: var(--color-scheme, dark);">
@@ -1545,6 +1564,28 @@
             </div>
           </div>
           <div class="watch-rules-list" id="watchRulesList"></div>
+        </div>
+      </details>
+
+      <details class="setting-group" data-setting-group="sync">
+        <summary class="setting-group-title">同步</summary>
+        <div class="setting-group-body">
+          <div class="setting-row">
+            <label>浏览器同步</label>
+            <label class="switch">
+              <input type="checkbox" id="browserSyncEnabled" aria-label="浏览器同步" checked>
+              <span class="switch-track"></span>
+            </label>
+          </div>
+          <div class="sync-status-text" id="syncStatusText">自动同步到当前浏览器账号</div>
+          <div class="setting-row">
+            <label>配置备份</label>
+            <div class="sync-actions">
+              <button class="btn-mini" id="exportConfig">导出</button>
+              <button class="btn-mini" id="importConfig">导入</button>
+              <input type="file" id="importConfigFile" accept="application/json,.json" hidden>
+            </div>
+          </div>
         </div>
       </details>
 

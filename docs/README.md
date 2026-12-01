@@ -8,6 +8,7 @@
 
 | 文档 | 用途与边界 |
 | --- | --- |
+| [配置同步与备份架构设计](superpowers/specs/2026-12-01-config-sync-design.md) | 覆盖 Phase 1 浏览器同步 + JSON 备份与 `SyncProvider` 扩展架构，以及 Phase 2/3 云同步演进边界 |
 | [2026-10-19 多 Agent 对抗式项目审查与复审](reviews/2026-10-19-adversarial-project-review.md) | 当前工作区的 UI、性能、交互、可靠性、安全、测试与发布审查快照；包含已修复项和复审后的剩余风险，引用时须确认目标基线 |
 | [全局历史与内容源设计](superpowers/specs/2026-07-27-global-history-cache-design.md) | 解释身份合并、投影、并发与迁移的设计依据；具体实现以后台和弹窗测试为准 |
 | [列表 hover 设计](superpowers/specs/2026-07-10-popup-list-hover-feedback-design.md) | 保留整行反馈和状态分工的设计依据 |
