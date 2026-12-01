@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 // Release check for aihot-notifier.zip. Run after packing: node scripts/verify-package.mjs [zip]
 // Fails (exit 1) unless the ZIP holds exactly the pack.sh whitelist, every entry matches the
-// working tree byte-for-byte, and every script/icon the extension references is packaged.
+// working tree (LF-normalized for text files, byte-for-byte for binaries), and every script/icon
+// the extension references is packaged.
 import fs from 'node:fs';
 import path from 'node:path';
 import zlib from 'node:zlib';
@@ -10,6 +11,12 @@ import { fileURLToPath } from 'node:url';
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const zipPath = path.resolve(root, process.argv[2] || 'aihot-notifier.zip');
 const ALLOWED_HOSTS = ['https://aihot.news/*'];
+const TEXT_EXTENSIONS = new Set(['.js', '.mjs', '.html', '.css', '.json', '.md', '.txt', '.sh']);
+function sameContent(name, zipBuf, workBuf) {
+  if (zipBuf.equals(workBuf)) return true;
+  if (!TEXT_EXTENSIONS.has(path.posix.extname(name).toLowerCase())) return false;
+  return zipBuf.toString('utf8').replace(/\r\n/g, '\n') === workBuf.toString('utf8').replace(/\r\n/g, '\n');
+}
 const problems = [];
 
 // Minimal ZIP reader (stored + deflate), enough for archives produced by zip or .NET.
@@ -73,7 +80,7 @@ for (const name of actual) {
   if (name.includes('\\')) problems.push(`entry uses a backslash path: ${name}`);
   if (path.posix.basename(name).startsWith('_')) problems.push(`entry name starts with "_" (Chrome rejects it): ${name}`);
   if (!expected.has(name)) problems.push(`entry is not in the pack.sh whitelist: ${name}`);
-  else if (!entries.get(name).equals(fs.readFileSync(path.join(root, name)))) problems.push(`entry differs from the working tree: ${name}`);
+  else if (!sameContent(name, entries.get(name), fs.readFileSync(path.join(root, name)))) problems.push(`entry differs from the working tree: ${name}`);
 }
 for (const name of expected) {
   if (!actual.has(name)) problems.push(`whitelisted file missing from ZIP: ${name}`);

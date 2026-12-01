@@ -57,6 +57,8 @@ const CATEGORY_MAP = {
 };
 
 const VALID_THEMES = new Set(['dark', 'green-dark', 'chrome-dark', 'slate-night']);
+const DEFAULT_INTERVAL = 5;
+const MIN_INTERVAL = 2;
 const DEFAULT_HISTORY_DAYS = 1;
 const POPUP_CACHE_KEY = 'popupDataSnapshot';
 const POPUP_SESSION_KEY = 'popupWarmSession';
@@ -871,8 +873,7 @@ function applyFontFamily(font) {
 
 function applyConfig(data, options = {}) {
   enabledEl.checked = data.enabled !== false;
-  let interval = data.interval || 2;
-  if (interval < 2) interval = 2;
+  const interval = Math.max(Number(data.interval) || DEFAULT_INTERVAL, MIN_INTERVAL);
   intervalEl.value = String(interval);
   if (options.preserveFeedMode !== true) feedModeEl.value = normalizeFeedMode(data.feedMode);
   const theme = normalizeTheme(data.theme);
@@ -1166,7 +1167,7 @@ function isReadFast(item, readIdSet, readAllBeforeTime) {
 function normalizeConfigSnapshot(data = {}) {
   return {
     enabled: data.enabled !== false,
-    interval: Math.max(Number(data.interval) || 2, 2),
+    interval: Math.max(Number(data.interval) || DEFAULT_INTERVAL, MIN_INTERVAL),
     theme: normalizeTheme(data.theme),
     fontFamily: normalizeFontFamily(data.fontFamily),
     fontSize: data.fontSize || 'medium',
@@ -1317,9 +1318,7 @@ async function openHistoryItem(item) {
     if (!cachedReadIds.has(key)) {
       cachedReadIds.add(key);
       if (url !== key) cachedReadIds.add(url);
-      const arr = [...cachedReadIds];
-      if (arr.length > 100) arr.splice(0, arr.length - 100);
-      writePopupCache({ readIds: arr });
+      writePopupCache({ readIds: [...cachedReadIds] });
       lastRenderSignature = '';
     }
     elements.forEach(el => {

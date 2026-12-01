@@ -126,7 +126,7 @@ if (popupTemplateStart >= 'const popupTemplate = '.length && popupTemplateEnd > 
 console.log('\n[popup首帧尺寸与背景]');
 assert(/^!theme-comparison-preview\.html\s*$/m.test(gitignore), '主题比较预览纳入版本控制，干净检出可同步');
 assert(themePreviewHtml !== null, '主题比较预览文件存在');
-assert(previewPopupTemplate === popupHtml, '主题比较预览复用最新 popup.html 模板');
+assert(previewPopupTemplate.replace(/\r\n/g, '\n') === popupHtml.replace(/\r\n/g, '\n'), '主题比较预览复用最新 popup.html 模板');
 assert(/<meta\s+name="color-scheme"\s+content="dark"\s*>/i.test(popupHtml), '声明深色 color-scheme，避免首帧默认白色画布');
 assert(hasDeclaration(htmlStyle, 'width', '420px'), 'html 根节点内联声明首帧宽度');
 assert(hasDeclaration(htmlStyle, 'min-width', '420px'), 'html 根节点内联声明最小宽度');
@@ -943,6 +943,25 @@ assert(/\.item\.read \.item-title\s*{\s*color:\s*color-mix\(in oklab, var\(--tex
   && /\.item\.read \.item-summary\s*{\s*color:\s*color-mix\(in oklab, var\(--text-read\) 90%, var\(--bg\)\);/.test(popupHtml)
   && /\.item\.read \.item-meta\s*{\s*color:\s*color-mix\(in oklab, var\(--text-3\) 86%, var\(--bg\)\);/.test(popupHtml), '已读标题、摘要、元信息只压明度，三层不并档');
 assert(/\.item\.read \.watch-badge\s*{[\s\S]*?color:\s*color-mix\(in oklab, var\(--accent\) 78%, var\(--bg\)\)/.test(popupHtml) && /\.item\.read \.cat-tag\.cat-model \{ color: color-mix\(in oklab, var\(--cat-model\) 80%, var\(--bg\)\)/.test(popupHtml), '已读的特关与分类标签向底色后退，保留色相');
+
+console.log('\n[前后端默认配置与热缓存一致性]');
+const bgSourceForCheck = fs.readFileSync(require('path').join(__dirname, 'background.js'), 'utf8');
+const bgDefaultIntervalMatch = bgSourceForCheck.match(/const DEFAULT_INTERVAL = (\d+);/);
+assert(Boolean(bgDefaultIntervalMatch), 'background.js 定义了 DEFAULT_INTERVAL');
+const bgDefaultInterval = bgDefaultIntervalMatch ? bgDefaultIntervalMatch[1] : '';
+assert(
+  new RegExp(`<select[^>]*id="interval"(?:(?!</select>)[\\s\\S])*?<option value="${bgDefaultInterval}" selected>`).test(popupHtml),
+  'popup.html 默认检查频率与 background.js 的 DEFAULT_INTERVAL 一致'
+);
+assert(
+  new RegExp(`const DEFAULT_INTERVAL = ${bgDefaultInterval};`).test(popupJs),
+  'popup.js 的 DEFAULT_INTERVAL 与 background.js 一致'
+);
+assert(
+  !/if \(arr\.length > 100\) arr\.splice\(0, arr\.length - 100\)/.test(popupJs),
+  'popup.js 乐观标记已读时不把热缓存 readIds 截断为 100 条'
+);
+
 console.log(`\n${'='.repeat(40)}`);
 console.log(`结果: ${passed} passed, ${failed} failed`);
 if (failed > 0) process.exit(1);

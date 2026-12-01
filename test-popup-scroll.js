@@ -405,3 +405,18 @@ test('watch rule list toggles symmetric head and tail fades with its scroll posi
   list.dispatch('scroll');
   assert.deepEqual(fades(), [true, false]);
 });
+
+test('optimistic openHistoryItem keeps more than 100 readIds in warm cache', async () => {
+  const popup = createPopup();
+  popup.sandbox.CSS = { escape: value => String(value) };
+  popup.data.readIds = Array.from({ length: 120 }, (_, i) => `old-read-${i}`);
+  popup.sandbox.renderHistory(popup.data);
+  const firstItem = popup.list.querySelectorAll('.item')[0];
+  popup.sandbox.document.querySelectorAll = selector =>
+    selector === '.item.unread' ? popup.list.querySelectorAll('.item.unread') : [firstItem];
+  await popup.sandbox.openHistoryItem(firstItem);
+  const snapshot = JSON.parse(popup.sandbox.localStorage.getItem('popupDataSnapshot'));
+  assert.ok(snapshot.data.readIds.length >= 121, `expected >= 121 readIds, got ${snapshot.data.readIds.length}`);
+  assert.ok(snapshot.data.readIds.includes('old-read-0'));
+  assert.ok(snapshot.data.readIds.includes(firstItem.dataset.key));
+});

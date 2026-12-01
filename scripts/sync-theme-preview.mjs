@@ -6,7 +6,7 @@ const projectRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '
 const popupPath = path.join(projectRoot, 'popup.html');
 const previewPath = path.join(projectRoot, 'theme-comparison-preview.html');
 const preview = fs.readFileSync(previewPath, 'utf8');
-const popup = fs.readFileSync(popupPath, 'utf8');
+const popup = fs.readFileSync(popupPath, 'utf8').replace(/\r\n/g, '\n');
 const declaration = 'const popupTemplate = ';
 const start = preview.indexOf(declaration);
 const templateTail = start === -1
