@@ -28,6 +28,7 @@ node test-notification-reliability.js
 node test-popup-ui.js
 node test-feed-state.js
 node test-watch-rules.js
+node test-sync-config.js
 node test-popup-reliability.js
 node test-popup-scroll.js
 node test-refresh-spinner.js
@@ -46,6 +47,7 @@ node screenshot.mjs
 - **popup.html + popup.js** — 弹窗 UI。读取 storage 渲染资讯列表，管理已读状态和设置面板。通知开关/轮询间隔变更通过 `chrome.runtime.sendMessage` 通知 background；外观类设置仅本地保存和重渲染。设置面板按 `常规 / 外观 / 特关 / 同步 / 调试` 分组，打开设置时默认不展开任何分组。
 - **feed-state.js / popup-reliability.js** — 分别提供共享内容源投影，以及弹窗异步加载、回滚、特关会话置顶和滚动恢复控制器。
 - **watch-rules.js** — 后台与弹窗共享的特关规则归一化、匹配和添加合并逻辑；修改匹配语义只改这里，并运行 `node test-watch-rules.js`。
+- **sync-config.js** — 后台与弹窗共享的配置快照白名单、分片配额保护、`SyncProvider` 抽象与 `chrome-sync` 实现；修改同步语义后运行 `node test-sync-config.js`。
 - **manifest.json** — 权限：alarms、notifications、storage。host_permissions 仅为 `https://aihot.news/*`。
 
 ## 代码风格与命名约定

@@ -2037,10 +2037,9 @@ chrome.alarms.onAlarm.addListener((alarm) => {
   if (alarm.name === ALARM_NAME) {
     return runMigratedStateMutation(async () => {
       const watchCycle = { attempted: new Set(), sent: 0 };
-      await runPostCommitSideEffect('alarm pending config sync flush', flushPendingConfigSync);
       await pollForUpdatesInternal(watchCycle);
       return checkWatchRemindersInternal(getCycleWatchNotificationBudget(watchCycle.sent), watchCycle);
-    });
+    }).then(result => runPostCommitSideEffect('alarm pending config sync flush', flushPendingConfigSync).then(() => result));
   }
 });
 
@@ -2092,13 +2091,18 @@ async function commitIncomingConfigSettings(nextSettings, options = {}) {
   } else if (!Array.isArray(prevRaw.watchRules)) {
     await chrome.storage.local.set({ watchRules: nextWatchRules });
   }
-  await writeConfigSyncState({
+  const syncStatePatch = {
     localUpdatedAt: updatedAt,
-    lastSyncAt: options.markSynced === false ? undefined : now,
-    lastSyncedHash: options.markSynced === false ? undefined : nextHash,
     pendingPush: options.markSynced === false,
     lastError: ''
-  });
+  };
+  if (options.markSynced === false) {
+    syncStatePatch.lastSyncedHash = '';
+  } else {
+    syncStatePatch.lastSyncAt = now;
+    syncStatePatch.lastSyncedHash = nextHash;
+  }
+  await writeConfigSyncState(syncStatePatch);
 
   return {
     settings: normalized,
@@ -2171,9 +2175,9 @@ function scheduleDebouncedConfigSync() {
 }
 
 async function flushPendingConfigSync() {
-  const syncState = await readConfigSyncState();
+  const syncState = await runMigratedStateMutation(readConfigSyncState);
   if (!syncState.enabled || !syncState.pendingPush) return { ok: true, skipped: true };
-  return pushLocalConfigToSync();
+  return reconcileConfigSync();
 }
 
 async function reconcileConfigSyncInternal() {
@@ -2365,10 +2369,9 @@ chrome.runtime.onStartup.addListener(() => runMigratedStateMutation(async () => 
   await setupAlarm();
 }).then(() => runPostCommitSideEffect('startup config sync', reconcileConfigSync)));
 
-void runMigratedStateMutation(async () => {
-  await recoverAllFeedContinuationStatus();
-  await runPostCommitSideEffect('sw wake pending config sync flush', flushPendingConfigSync);
-}).catch(e => console.warn('[AI HOT] failed to initialize canonical history:', e));
+void runMigratedStateMutation(recoverAllFeedContinuationStatus)
+  .then(() => runPostCommitSideEffect('sw wake pending config sync flush', flushPendingConfigSync))
+  .catch(e => console.warn('[AI HOT] failed to initialize canonical history:', e));
 
 chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
   if (msg.type === 'openItem') {
@@ -2509,7 +2512,7 @@ if (typeof module === 'object' && module.exports) {
     handleRemoteSyncChangeForTest: changes => handleRemoteSyncChange(changes),
     importConfigSnapshotForTest: raw => importConfigSnapshotFromRaw(raw),
     pushLocalConfigToSyncForTest: options => runMigratedStateMutation(() => pushLocalConfigToSync(options)),
-    flushPendingConfigSyncForTest: () => runMigratedStateMutation(flushPendingConfigSync),
+    flushPendingConfigSyncForTest: () => flushPendingConfigSync(),
     resetAndPollForTest(feedMode, capabilities = {}) {
       const generation = ++sourceSwitchGeneration;
       return ensureCanonicalHistoryMigration()

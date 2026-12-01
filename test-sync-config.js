@@ -428,6 +428,49 @@ async function runTests() {
   const afterFlushRemote = await syncConfig.createChromeSyncProvider(deadlockEnv.syncArea).pull();
   assert(afterFlushRemote && afterFlushRemote.snapshot.settings.theme === 'slate-night', '补推后的最新配置已持久化到 chrome.storage.sync');
 
+
+  console.log('\n[8. 二轮评审回归：LWW 补推防覆盖、布尔边界与 lastSyncAt 保留]');
+  // Boolean values must not be snapped as 1/0 (P2 #3)
+  const boolNorm = syncConfig.normalizeSyncSettings({ interval: true, historyDays: false });
+  assert(boolNorm.interval === 5 && boolNorm.historyDays === 1, '布尔值 interval/historyDays 回退默认值而非吸附为数字');
+
+  // Offline/disabled sync import must preserve prior lastSyncAt (P2 #2)
+  const offlineEnv = loadBackgroundWithSync({
+    configSyncState: {
+      activeProvider: 'chrome-sync',
+      enabled: false,
+      lastSyncAt: '2026-12-01T01:00:00.000Z',
+      lastSyncedHash: 'fnv1a-00000001'
+    }
+  });
+  const offlineImp = await offlineEnv.bg.importConfigSnapshotForTest(validImportJson);
+  assert(offlineImp.ok && offlineEnv.localArea._store.configSyncState.lastSyncAt === '2026-12-01T01:00:00.000Z', '关闭同步时导入配置保留既有 lastSyncAt');
+
+  // P1 #1: flushPendingConfigSync must run LWW reconcile and NOT overwrite newer remote config!
+  const newerRemoteStore = createMemoryStorageArea({}, { enforceSyncQuota: true });
+  await syncConfig.createChromeSyncProvider(newerRemoteStore).push(syncConfig.buildConfigSnapshot({
+    theme: 'chrome-dark',
+    feedMode: 'selected',
+    interval: 30
+  }, { updatedAt: '2026-12-01T15:00:00.000Z' }));
+
+  const lwwFlushEnv = loadBackgroundWithSync({
+    theme: 'green-dark',
+    feedMode: 'all',
+    interval: 15,
+    configSyncState: {
+      activeProvider: 'chrome-sync',
+      enabled: true,
+      localUpdatedAt: '2026-12-01T14:00:00.000Z',
+      pendingPush: true
+    }
+  }, newerRemoteStore._store);
+
+  const lwwRes = await withTimeout(lwwFlushEnv.bg.flushPendingConfigSyncForTest(), 2000, 'lww flushPendingConfigSync');
+  assert(lwwRes.ok && lwwRes.action === 'pull', 'SW 唤醒补推发现远端更新更晚时改为 pull 而非覆盖远端');
+  assert(lwwFlushEnv.localArea._store.theme === 'chrome-dark' && lwwFlushEnv.localArea._store.feedMode === 'selected', '远端更新的配置已正确应用到本地且无死锁');
+  assert(lwwFlushEnv.localArea._store.configSyncState.pendingPush === false, '对账拉取完成后清除 pendingPush');
+
   console.log(`\n总计: ${passed} 通过, ${failed} 失败`);
   if (failed > 0) process.exit(1);
 }

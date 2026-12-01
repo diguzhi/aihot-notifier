@@ -513,10 +513,13 @@ function scrollHistoryTo(top) {
   historyList.scrollTo({ top, behavior: 'auto' });
 }
 
+let lastRenderedWatchRulesKey = '';
+
 function renderWatchRules(rules, options = {}) {
   if (!watchRulesList) return;
   const capturedFocus = captureWatchRuleActionFocus(watchRulesList, document.activeElement);
   const normalized = normalizeWatchRules(rules);
+  lastRenderedWatchRulesKey = JSON.stringify(normalized);
   if (normalized.length === 0) {
     watchRulesList.innerHTML = '';
     updateWatchRulesScrollHint();
@@ -895,7 +898,9 @@ function applyConfig(data, options = {}) {
   const days = normalizeHistoryDays(data.historyDays);
   historyDaysEl.value = String(days);
   watchOnlyEl.checked = data.watchOnly === true;
-  renderWatchRules(data.watchRules || []);
+  if (options.skipUnchangedWatchRules !== true || JSON.stringify(normalizeWatchRules(data.watchRules || [])) !== lastRenderedWatchRulesKey) {
+    renderWatchRules(data.watchRules || []);
+  }
   if (Object.prototype.hasOwnProperty.call(data, 'configSyncState')) renderSyncState(data.configSyncState);
 }
 
@@ -1550,9 +1555,17 @@ async function refreshPopupConfigFromStorage(options = {}) {
   ];
   const data = await chrome.storage.local.get([...keys, 'configSyncState']);
   const nextFeedMode = normalizeFeedMode(data.feedMode);
-  configMutationController.observeCommitted(normalizeConfigSnapshot(data));
+  const snapshot = normalizeConfigSnapshot(data);
+  const acceptedConfig = configMutationController.observeCommitted(snapshot);
+  const preserveFeedMode = feedModeSwitchController?.getState().pendingMode !== null;
   feedModeSwitchController.observeCommittedMode(nextFeedMode);
-  applyConfig(data);
+  if (acceptedConfig !== false) {
+    applyConfig(data, {
+      preserveFeedMode,
+      skipUnchangedWatchRules: options.skipUnchangedWatchRules === true
+    });
+    writePopupCache(snapshot);
+  }
   if (options.reloadHistory) {
     loadHistory(nextFeedMode, { immediate: true })
       .catch(() => showPopupStatus('内容加载失败，请重试。'));
@@ -1562,17 +1575,20 @@ async function refreshPopupConfigFromStorage(options = {}) {
 if (browserSyncEnabledEl) {
   browserSyncEnabledEl.addEventListener('change', async () => {
     const nextEnabled = browserSyncEnabledEl.checked;
+    browserSyncEnabledEl.disabled = true;
     try {
       const response = await chrome.runtime.sendMessage({ type: 'setBrowserSyncEnabled', enabled: nextEnabled });
       if (!response || !response.ok) throw new Error(response?.error || '同步设置保存失败');
       renderSyncState(response.syncState);
       if (response.reconciledAction === 'pull') {
-        await refreshPopupConfigFromStorage({ reloadHistory: true });
+        await refreshPopupConfigFromStorage({ reloadHistory: true, skipUnchangedWatchRules: true });
       }
       showPopupStatus('');
     } catch (_e) {
       browserSyncEnabledEl.checked = !nextEnabled;
       showPopupStatus('更新同步设置失败，请重试。');
+    } finally {
+      browserSyncEnabledEl.disabled = false;
     }
   });
 }
@@ -1677,8 +1693,7 @@ if (chrome.storage && chrome.storage.onChanged && typeof chrome.storage.onChange
     const syncKeys = syncConfigApi.SYNC_CONFIG_KEYS || [];
     const hasConfigChange = syncKeys.some(key => Object.prototype.hasOwnProperty.call(changes, key));
     if (hasConfigChange) {
-      const affectsList = Boolean(changes.feedMode || changes.historyDays || changes.watchOnly || changes.watchRules);
-      refreshPopupConfigFromStorage({ reloadHistory: affectsList }).catch(() => {});
+      refreshPopupConfigFromStorage({ skipUnchangedWatchRules: true }).catch(() => {});
     }
   });
 }

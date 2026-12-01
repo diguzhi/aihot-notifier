@@ -128,8 +128,8 @@ AI HOT Notifier 当前将所有配置与运行状态保存在 `chrome.storage.lo
 - 常规 10 项配置（含数十条特关规则）序列化后通常仅 **1–3 KB**，单键即可放下。
 - 为兼容极大量 `watchRules`，采用轻量分片存储：
   - `aihot_cfg_meta_v1`：`{ schemaVersion, updatedAt, clientVersion, hash, chunkCount }`
-  - `aihot_cfg_chunk_0` .. `aihot_cfg_chunk_N`：将 `JSON.stringify(settings)` 按单块不超过 **7,000 字节（UTF-8）** 切分，留足 key 名称与转义余量。
-  - 写入时先写所有 chunk 再原子更新 meta（并清理多余旧 chunk）；读取时先校验 `chunkCount` 与所有 chunk 完整存在，避免半截写入导致配置损坏。
+  - `aihot_cfg_chunk_0` .. `aihot_cfg_chunk_N`：将 `JSON.stringify(settings)` 按编码后单块不超过 **7,800 字节（含 JSON 二次转义与 key 开销，严格低于 8,192 字节）** 切分，留足 key 名称与转义余量。
+  - 写入时通过单次原子 `storage.set({ ...chunkMap, [metaKey]: meta })` 同步落盘分片与元数据（清理多余旧 chunk 失败降级为非致命），拉取时校验 `meta.hash` 一致性；读取时先校验 `chunkCount` 与所有 chunk 完整存在，避免半截写入导致配置损坏。
   - 若总体积超过安全上限（64 KB），拒绝覆盖同步区并在设置面板提示“配置体积超出浏览器同步上限，请使用导出备份”，本地配置保持不受影响。
 
 ### 3. 远端变更监听与后台联动

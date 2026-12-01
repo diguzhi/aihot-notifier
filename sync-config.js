@@ -88,6 +88,7 @@
   }
 
   function snapToNearestOption(value, options, fallback) {
+    if (typeof value === 'boolean') return fallback;
     const parsed = Number(value);
     if (!Number.isFinite(parsed) || parsed <= 0) return fallback;
     let best = options[0];
@@ -146,9 +147,6 @@
     const normalizeFeedMode = feedState && typeof feedState.normalizeFeedMode === 'function'
       ? feedState.normalizeFeedMode
       : normalizeFeedModeFallback;
-    const normalizeHistoryDays = feedState && typeof feedState.normalizeHistoryDays === 'function'
-      ? feedState.normalizeHistoryDays
-      : normalizeHistoryDaysFallback;
 
     return {
       enabled: source.enabled !== false,
