@@ -393,13 +393,24 @@
     .sync-status-text {
       font-size: 11px;
       line-height: 1.4;
-      color: var(--text-dim);
+      color: var(--text-3);
       margin-top: -2px;
       word-break: break-word;
     }
 
     .sync-status-text.is-error {
       color: var(--state-fail);
+    }
+
+    .sync-actions .btn-mini.is-success {
+      color: var(--accent);
+      border-color: var(--accent);
+      background: var(--accent-soft);
+    }
+
+    .sync-actions .btn-mini.is-fail {
+      color: var(--state-fail);
+      border-color: var(--state-fail);
     }
 
     .btn-mini {

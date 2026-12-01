@@ -1505,7 +1505,7 @@ function formatSyncTimeLabel(iso) {
   const date = new Date(iso);
   if (Number.isNaN(date.getTime())) return '';
   const pad = n => String(n).padStart(2, '0');
-  return `${pad(date.getMonth() + 1)}/${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`;
+  return `${date.getFullYear()}/${pad(date.getMonth() + 1)}/${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`;
 }
 
 function renderSyncState(rawState) {
@@ -1530,10 +1530,33 @@ function renderSyncState(rawState) {
     : '自动同步到当前浏览器账号';
 }
 
-function flashMiniButtonLabel(button, label, fallbackLabel) {
+function flashMiniButtonLabel(button, label, fallbackLabel, state = '') {
   if (!button) return;
+  if (button._flashTimer) clearTimeout(button._flashTimer);
   button.textContent = label;
-  setTimeout(() => { button.textContent = fallbackLabel; }, 1500);
+  button.classList.toggle('is-success', state === 'success');
+  button.classList.toggle('is-fail', state === 'fail');
+  button._flashTimer = setTimeout(() => {
+    button._flashTimer = null;
+    button.textContent = fallbackLabel;
+    button.classList.remove('is-success', 'is-fail');
+  }, 1500);
+}
+
+async function refreshPopupConfigFromStorage(options = {}) {
+  const keys = syncConfigApi.SYNC_CONFIG_KEYS || [
+    'enabled', 'interval', 'feedMode', 'watchOnly', 'historyDays',
+    'openPositionMode', 'theme', 'fontFamily', 'fontSize', 'watchRules'
+  ];
+  const data = await chrome.storage.local.get([...keys, 'configSyncState']);
+  const nextFeedMode = normalizeFeedMode(data.feedMode);
+  configMutationController.observeCommitted(normalizeConfigSnapshot(data));
+  feedModeSwitchController.observeCommittedMode(nextFeedMode);
+  applyConfig(data);
+  if (options.reloadHistory) {
+    loadHistory(nextFeedMode, { immediate: true })
+      .catch(() => showPopupStatus('内容加载失败，请重试。'));
+  }
 }
 
 if (browserSyncEnabledEl) {
@@ -1543,6 +1566,9 @@ if (browserSyncEnabledEl) {
       const response = await chrome.runtime.sendMessage({ type: 'setBrowserSyncEnabled', enabled: nextEnabled });
       if (!response || !response.ok) throw new Error(response?.error || '同步设置保存失败');
       renderSyncState(response.syncState);
+      if (response.reconciledAction === 'pull') {
+        await refreshPopupConfigFromStorage({ reloadHistory: true });
+      }
       showPopupStatus('');
     } catch (_e) {
       browserSyncEnabledEl.checked = !nextEnabled;
@@ -1576,10 +1602,10 @@ if (exportConfigBtn) {
       link.click();
       link.remove();
       setTimeout(() => URL.revokeObjectURL(url), 1000);
-      flashMiniButtonLabel(exportConfigBtn, '已导出', '导出');
+      flashMiniButtonLabel(exportConfigBtn, '成功', '导出', 'success');
       showPopupStatus('');
     } catch (_e) {
-      flashMiniButtonLabel(exportConfigBtn, '失败', '导出');
+      flashMiniButtonLabel(exportConfigBtn, '失败', '导出', 'fail');
       showPopupStatus('导出配置失败，请重试。');
     }
   });
@@ -1595,19 +1621,26 @@ if (importConfigBtn && importConfigFileEl) {
     const file = importConfigFileEl.files && importConfigFileEl.files[0];
     importConfigFileEl.value = '';
     if (!file) return;
+    const maxFileBytes = (syncConfigApi.SYNC_TOTAL_MAX_BYTES || 65536) * 2;
+    if (typeof file.size === 'number' && file.size > maxFileBytes) {
+      flashMiniButtonLabel(importConfigBtn, '失败', '导入', 'fail');
+      showPopupStatus('配置文件体积过大。');
+      return;
+    }
+    importConfigBtn.disabled = true;
     try {
       const text = await file.text();
       if (typeof syncConfigApi.parseConfigSnapshot === 'function') {
         const preview = syncConfigApi.parseConfigSnapshot(text);
         if (!preview.ok) {
-          flashMiniButtonLabel(importConfigBtn, '失败', '导入');
+          flashMiniButtonLabel(importConfigBtn, '失败', '导入', 'fail');
           showPopupStatus(preview.error || '配置文件无效。');
           return;
         }
       }
       const response = await chrome.runtime.sendMessage({ type: 'importConfigSnapshot', raw: text });
       if (!response || !response.ok) {
-        flashMiniButtonLabel(importConfigBtn, '失败', '导入');
+        flashMiniButtonLabel(importConfigBtn, '失败', '导入', 'fail');
         showPopupStatus(response?.error || '导入配置失败，请检查文件格式。');
         return;
       }
@@ -1616,13 +1649,20 @@ if (importConfigBtn && importConfigFileEl) {
       feedModeSwitchController.observeCommittedMode(normalizeFeedMode(nextSettings.feedMode));
       applyConfig({ ...nextSettings, configSyncState: response.syncState });
       if (nextSettings.openPositionMode === 'unread') clearScrollPosition();
-      flashMiniButtonLabel(importConfigBtn, '已导入', '导入');
-      showPopupStatus(response.syncError ? `配置已导入，但云同步失败：${response.syncError}` : (response.warning || ''));
+      flashMiniButtonLabel(importConfigBtn, '成功', '导入', 'success');
+      const postImportStatus = response.syncError
+        ? `配置已导入，但云同步失败：${response.syncError}`
+        : (response.warning || '');
       loadHistory(normalizeFeedMode(nextSettings.feedMode), { immediate: true })
+        .then(() => {
+          if (postImportStatus) showPopupStatus(postImportStatus);
+        })
         .catch(() => showPopupStatus('配置已导入，但内容加载失败，请重试。'));
     } catch (_e) {
-      flashMiniButtonLabel(importConfigBtn, '失败', '导入');
+      flashMiniButtonLabel(importConfigBtn, '失败', '导入', 'fail');
       showPopupStatus('导入配置失败，请重试。');
+    } finally {
+      importConfigBtn.disabled = false;
     }
   });
 }
@@ -1630,8 +1670,15 @@ if (importConfigBtn && importConfigFileEl) {
 if (chrome.storage && chrome.storage.onChanged && typeof chrome.storage.onChanged.addListener === 'function') {
   chrome.storage.onChanged.addListener((changes, areaName) => {
     if (areaName && areaName !== 'local') return;
-    if (changes && changes.configSyncState) {
+    if (!changes) return;
+    if (changes.configSyncState) {
       renderSyncState(changes.configSyncState.newValue);
+    }
+    const syncKeys = syncConfigApi.SYNC_CONFIG_KEYS || [];
+    const hasConfigChange = syncKeys.some(key => Object.prototype.hasOwnProperty.call(changes, key));
+    if (hasConfigChange) {
+      const affectsList = Boolean(changes.feedMode || changes.historyDays || changes.watchOnly || changes.watchRules);
+      refreshPopupConfigFromStorage({ reloadHistory: affectsList }).catch(() => {});
     }
   });
 }

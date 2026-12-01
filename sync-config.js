@@ -2,7 +2,8 @@
   const SYNC_SCHEMA_VERSION = 1;
   const SYNC_META_KEY = 'aihot_cfg_meta_v1';
   const SYNC_CHUNK_PREFIX = 'aihot_cfg_chunk_';
-  const SYNC_CHUNK_MAX_BYTES = 7000;
+  const SYNC_CHUNK_MAX_BYTES = 7800;
+  const SYNC_CHUNK_KEY_OVERHEAD_BYTES = 24;
   const SYNC_TOTAL_MAX_BYTES = 64 * 1024;
   const SYNC_MAX_CHUNKS = 12;
   const SYNC_DEBOUNCE_MS = 1500;
@@ -26,8 +27,8 @@
   const VALID_FONT_SIZES = new Set(['small', 'medium', 'large', 'xlarge', 'xxlarge']);
   const VALID_OPEN_POSITION_MODES = new Set(['free', 'unread']);
   const DEFAULT_INTERVAL = 5;
-  const MIN_INTERVAL = 2;
-  const MAX_INTERVAL = 1440;
+  const VALID_INTERVALS = [2, 5, 15, 30, 60];
+  const VALID_HISTORY_DAYS = [1, 2, 3, 5, 7];
 
   const DEFAULT_SYNC_CONFIG = Object.freeze({
     enabled: true,
@@ -48,6 +49,7 @@
     localUpdatedAt: '',
     lastSyncAt: '',
     lastSyncedHash: '',
+    pendingPush: false,
     lastError: ''
   });
 
@@ -85,10 +87,31 @@
     return Math.min(Math.max(Math.round(parsed), 1), 7);
   }
 
+  function snapToNearestOption(value, options, fallback) {
+    const parsed = Number(value);
+    if (!Number.isFinite(parsed) || parsed <= 0) return fallback;
+    let best = options[0];
+    let bestDiff = Math.abs(parsed - best);
+    for (let i = 1; i < options.length; i++) {
+      const diff = Math.abs(parsed - options[i]);
+      if (diff < bestDiff) {
+        best = options[i];
+        bestDiff = diff;
+      }
+    }
+    return best;
+  }
+
   function normalizeInterval(interval) {
-    const parsed = Number(interval);
-    if (!Number.isFinite(parsed) || parsed <= 0) return DEFAULT_INTERVAL;
-    return Math.min(Math.max(Math.round(parsed), MIN_INTERVAL), MAX_INTERVAL);
+    return snapToNearestOption(interval, VALID_INTERVALS, DEFAULT_INTERVAL);
+  }
+
+  function normalizeSyncHistoryDays(days) {
+    const feedState = getFeedStateApi();
+    const base = feedState && typeof feedState.normalizeHistoryDays === 'function'
+      ? feedState.normalizeHistoryDays(days)
+      : normalizeHistoryDaysFallback(days);
+    return snapToNearestOption(base, VALID_HISTORY_DAYS, 1);
   }
 
   function normalizeTheme(theme) {
@@ -132,7 +155,7 @@
       interval: normalizeInterval(source.interval),
       feedMode: normalizeFeedMode(source.feedMode),
       watchOnly: source.watchOnly === true,
-      historyDays: normalizeHistoryDays(source.historyDays),
+      historyDays: normalizeSyncHistoryDays(source.historyDays),
       openPositionMode: normalizeOpenPositionMode(source.openPositionMode),
       theme: normalizeTheme(source.theme),
       fontFamily: normalizeFontFamily(source.fontFamily),
@@ -157,6 +180,7 @@
       localUpdatedAt: normalizeIsoTimestamp(source.localUpdatedAt, ''),
       lastSyncAt: normalizeIsoTimestamp(source.lastSyncAt, ''),
       lastSyncedHash: typeof source.lastSyncedHash === 'string' ? source.lastSyncedHash : '',
+      pendingPush: source.pendingPush === true,
       lastError: typeof source.lastError === 'string' ? source.lastError.slice(0, 300) : ''
     };
   }
@@ -271,26 +295,31 @@
     };
   }
 
-  function splitUtf8String(text, maxBytes = SYNC_CHUNK_MAX_BYTES) {
+  function getJsonEncodedCharBytes(ch) {
+    return getUtf8ByteLength(JSON.stringify(ch).slice(1, -1));
+  }
+
+  function splitUtf8String(text, maxEncodedBytes = SYNC_CHUNK_MAX_BYTES) {
     const str = String(text);
-    const totalBytes = getUtf8ByteLength(str);
-    if (totalBytes > SYNC_TOTAL_MAX_BYTES) {
+    const totalEncodedBytes = getUtf8ByteLength(JSON.stringify(str));
+    if (totalEncodedBytes > SYNC_TOTAL_MAX_BYTES) {
       const error = new Error('配置体积超出浏览器同步上限，请使用导出备份。');
       error.code = 'QUOTA_EXCEEDED';
       throw error;
     }
-    if (totalBytes <= maxBytes) return [str];
+    const maxBodyBytes = Math.max(256, maxEncodedBytes - SYNC_CHUNK_KEY_OVERHEAD_BYTES);
+    if (totalEncodedBytes <= maxBodyBytes) return [str];
 
     const chunks = [];
     let current = '';
-    let currentBytes = 0;
+    let currentBytes = 2; // outer JSON quotes
 
     for (const ch of str) {
-      const chBytes = getUtf8ByteLength(ch);
-      if (currentBytes + chBytes > maxBytes && current.length > 0) {
+      const chBytes = getJsonEncodedCharBytes(ch);
+      if (currentBytes + chBytes > maxBodyBytes && current.length > 0) {
         chunks.push(current);
         current = ch;
-        currentBytes = chBytes;
+        currentBytes = 2 + chBytes;
       } else {
         current += ch;
         currentBytes += chBytes;
@@ -353,9 +382,13 @@
       settings
     });
     if (!parsed.ok) return null;
+    const revision = computeSettingsHash(parsed.snapshot.settings);
+    if (typeof meta.hash === 'string' && meta.hash && meta.hash !== revision) {
+      return null;
+    }
     return {
       snapshot: parsed.snapshot,
-      revision: computeSettingsHash(parsed.snapshot.settings)
+      revision
     };
   }
 
@@ -376,7 +409,7 @@
       return { action: 'noop', reason: 'in-sync', localHash, remoteHash };
     }
 
-    if (!localCustom) {
+    if (!localCustom && !localUpdatedAt) {
       return { action: 'pull', reason: 'fresh-install', localHash, remoteHash };
     }
 
@@ -447,8 +480,7 @@
           : 0;
 
         const { meta, chunkMap, hash, chunkCount } = chunkSnapshotSettings(snapshot);
-        await storage.set(chunkMap);
-        await storage.set({ [SYNC_META_KEY]: meta });
+        await storage.set({ ...chunkMap, [SYNC_META_KEY]: meta });
 
         if (previousChunkCount > chunkCount && typeof storage.remove === 'function') {
           const staleKeys = [];
@@ -456,7 +488,11 @@
             staleKeys.push(`${SYNC_CHUNK_PREFIX}${i}`);
           }
           if (staleKeys.length > 0) {
-            await storage.remove(staleKeys);
+            try {
+              await storage.remove(staleKeys);
+            } catch (_e) {
+              // Stale chunk cleanup is best-effort and must not fail a committed push.
+            }
           }
         }
 

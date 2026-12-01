@@ -21,10 +21,12 @@ function assert(condition, msg) {
   }
 }
 
-function createMemoryStorageArea(initial = {}) {
+function createMemoryStorageArea(initial = {}, options = {}) {
   const store = { ...initial };
+  let setCalls = 0;
   return {
     _store: store,
+    getSetCalls: () => setCalls,
     async get(keys) {
       if (keys == null) return { ...store };
       if (typeof keys === 'string') {
@@ -44,7 +46,23 @@ function createMemoryStorageArea(initial = {}) {
       return out;
     },
     async set(obj) {
-      Object.assign(store, obj);
+      setCalls++;
+      if (options.enforceSyncQuota) {
+        for (const [k, v] of Object.entries(obj)) {
+          const itemBytes = Buffer.byteLength(k, 'utf8') + Buffer.byteLength(JSON.stringify(v), 'utf8');
+          if (itemBytes > 8192) {
+            throw new Error(`QUOTA_BYTES_PER_ITEM quota exceeded for ${k}: ${itemBytes} bytes`);
+          }
+        }
+      }
+      const changes = {};
+      for (const [k, v] of Object.entries(obj)) {
+        changes[k] = { oldValue: store[k], newValue: v };
+        store[k] = v;
+      }
+      if (typeof options.onSet === 'function') {
+        options.onSet(changes);
+      }
     },
     async remove(keys) {
       const list = Array.isArray(keys) ? keys : [keys];
@@ -54,11 +72,24 @@ function createMemoryStorageArea(initial = {}) {
 }
 
 function loadBackgroundWithSync(initialLocal = {}, initialSync = {}) {
-  const localArea = createMemoryStorageArea(initialLocal);
-  const syncArea = createMemoryStorageArea(initialSync);
+  const storageListeners = [];
+  const localArea = createMemoryStorageArea(initialLocal, {
+    onSet(changes) {
+      setTimeout(() => {
+        storageListeners.forEach(fn => fn(changes, 'local'));
+      }, 0);
+    }
+  });
+  const syncArea = createMemoryStorageArea(initialSync, {
+    enforceSyncQuota: true,
+    onSet(changes) {
+      setTimeout(() => {
+        storageListeners.forEach(fn => fn(changes, 'sync'));
+      }, 0);
+    }
+  });
   const alarms = new Map();
   let badgeText = '';
-  const storageListeners = [];
   const messageListeners = [];
 
   const chromeMock = {
@@ -191,7 +222,7 @@ async function runTests() {
   assert(syncConfig.hasCustomSettings({ theme: 'green-dark' }), '修改任意项判定为自定义配置');
 
   console.log('\n[4. chrome-sync 分片、回收与配额保护]');
-  const syncStorage = createMemoryStorageArea();
+  const syncStorage = createMemoryStorageArea({}, { enforceSyncQuota: true });
   const chromeProvider = syncConfig.createChromeSyncProvider(syncStorage);
   const status = await chromeProvider.getStatus();
   assert(status.available && status.connected, 'chrome-sync 状态可用');
@@ -319,6 +350,83 @@ async function runTests() {
   assert(env.alarms.get('aihot-poll')?.periodInMinutes === 30, '导入新 interval 后同步重建 alarm');
   const afterImportRemote = await syncConfig.createChromeSyncProvider(env.syncArea).pull();
   assert(afterImportRemote && afterImportRemote.snapshot.settings.theme === 'green-dark', '导入成功后同步推送到 chrome.storage.sync');
+
+
+  console.log('\n[7. 评审回归：P0 死锁、二次转义配额、哈希校验、重置默认态与异步 onChanged]');
+  // Discrete option snapping (P2 #10)
+  const snapped = syncConfig.normalizeSyncSettings({ interval: 10, historyDays: 4 });
+  assert(snapped.interval === 5 && snapped.historyDays === 3, '非标准 interval/historyDays 自动吸附到 UI 合法档位');
+
+  // Reset-to-default LWW (P1 #7)
+  const resetDecision = syncConfig.resolveInitialSyncAction({
+    localRaw: { ...syncConfig.DEFAULT_SYNC_CONFIG },
+    localUpdatedAt: '2026-12-01T10:00:00.000Z',
+    remoteSnapshot: remoteCustom
+  });
+  assert(resetDecision.action === 'push' && resetDecision.reason === 'local-newer', '用户主动重置回默认态且本地时间更新时推送默认态，不误判为新安装');
+
+  // Atomic single set + meta.hash mismatch detection + non-fatal stale cleanup (P1 #4)
+  const atomicStore = createMemoryStorageArea({}, { enforceSyncQuota: true });
+  const atomicProvider = syncConfig.createChromeSyncProvider(atomicStore);
+  const beforeCalls = atomicStore.getSetCalls();
+  await atomicProvider.push(syncConfig.buildConfigSnapshot({ theme: 'slate-night', watchRules: [{ id: 'a1', source: 'X', author: 'A', keywords: ['"quoted"\\slash'], enabled: true }] }));
+  assert(atomicStore.getSetCalls() - beforeCalls === 1, 'chrome-sync push 使用单次原子 storage.set 写入分片与元数据');
+  // Tamper chunk without updating meta.hash
+  atomicStore._store[`${syncConfig.SYNC_CHUNK_PREFIX}0`] = JSON.stringify({ ...syncConfig.DEFAULT_SYNC_CONFIG, theme: 'green-dark' });
+  assert((await atomicProvider.pull()) === null, '分片内容与 meta.hash 不一致时安全返回 null');
+
+  // Non-fatal stale chunk removal
+  const flakyRemoveStore = createMemoryStorageArea({}, { enforceSyncQuota: true });
+  flakyRemoveStore.remove = async () => { throw new Error('remove failed'); };
+  const flakyProvider = syncConfig.createChromeSyncProvider(flakyRemoveStore);
+  await flakyProvider.push(bigSnapshot);
+  const shrinkRes = await flakyProvider.push(smallSnapshot);
+  assert(Boolean(shrinkRes && shrinkRes.revision), '旧分片清理失败不导致已提交的 push 报错');
+
+  // P0 Deadlock regression: feedMode change during reconcileConfigSync & importConfigSnapshot must resolve without hanging!
+  const withTimeout = (promise, ms, label) => Promise.race([
+    promise,
+    new Promise((_, reject) => setTimeout(() => reject(new Error(`TIMEOUT: ${label}`)), ms))
+  ]);
+
+  const remoteSelectedStorage = createMemoryStorageArea({}, { enforceSyncQuota: true });
+  await syncConfig.createChromeSyncProvider(remoteSelectedStorage).push(syncConfig.buildConfigSnapshot({
+    feedMode: 'selected',
+    theme: 'chrome-dark',
+    interval: 15
+  }, { updatedAt: '2026-12-01T11:00:00.000Z' }));
+
+  const deadlockEnv = loadBackgroundWithSync({
+    feedMode: 'all',
+    history: [{ id: 'keep-h1', title: 'Keep Me', summary: 's', source: 'S', url: 'https://example.com/k1', time: new Date().toISOString(), discoveredAt: new Date().toISOString() }],
+    readIds: ['keep-h1']
+  }, remoteSelectedStorage._store);
+
+  const recFeed = await withTimeout(deadlockEnv.bg.reconcileConfigSyncForTest(), 2000, 'reconcile feedMode change');
+  assert(recFeed.ok && recFeed.action === 'pull' && deadlockEnv.localArea._store.feedMode === 'selected', '远端 feedMode 变化对账无死锁并成功落地');
+  assert(deadlockEnv.localArea._store.history.length >= 1 && deadlockEnv.localArea._store.readIds.includes('keep-h1'), '远端切换 feedMode 不清空本地 history 与 readIds');
+
+  // Wait a tick for async onChanged listeners to fire and verify no echo pendingPush!
+  await new Promise(r => setTimeout(r, 30));
+  assert(deadlockEnv.localArea._store.configSyncState.pendingPush === false, '远端应用触发异步 onChanged 后不产生回环 pendingPush');
+
+  // Import changing feedMode back to 'all' must also complete without deadlock
+  const importBackJson = JSON.stringify(syncConfig.buildConfigSnapshot({
+    feedMode: 'all',
+    theme: 'dark',
+    interval: 5
+  }, { updatedAt: '2026-12-01T12:00:00.000Z' }));
+  const impFeed = await withTimeout(deadlockEnv.bg.importConfigSnapshotForTest(importBackJson), 2000, 'import feedMode change');
+  assert(impFeed.ok && deadlockEnv.localArea._store.feedMode === 'all', '导入 JSON 切换 feedMode 无死锁并成功落地');
+
+  // Local edit sets pendingPush and flushPendingConfigSync recovers after simulated SW sleep
+  await deadlockEnv.localArea.set({ theme: 'slate-night' });
+  await new Promise(r => setTimeout(r, 30));
+  assert(deadlockEnv.localArea._store.configSyncState.pendingPush === true, '本地配置变更通过异步 onChanged 标记 pendingPush=true');
+  const flushed = await deadlockEnv.bg.flushPendingConfigSyncForTest();
+  assert(flushed.ok && deadlockEnv.localArea._store.configSyncState.pendingPush === false, 'SW 唤醒/轮询补推成功并清除 pendingPush');
+  const afterFlushRemote = await syncConfig.createChromeSyncProvider(deadlockEnv.syncArea).pull();
+  assert(afterFlushRemote && afterFlushRemote.snapshot.settings.theme === 'slate-night', '补推后的最新配置已持久化到 chrome.storage.sync');
 
   console.log(`\n总计: ${passed} 通过, ${failed} 失败`);
   if (failed > 0) process.exit(1);

@@ -267,6 +267,10 @@ assert(/<details class="setting-group" data-setting-group="appearance">[\s\S]*?<
 assert(/<details class="setting-group watch-settings" data-setting-group="watch">[\s\S]*?<summary class="setting-group-title">特关<\/summary>[\s\S]*?id="watchRulesList"/.test(popupHtml), '特关分组默认收起并包含规则列表');
 assert(/<details class="setting-group setting-group-debug" data-setting-group="debug">[\s\S]*?<summary class="setting-group-title">调试<\/summary>[\s\S]*?id="copyLogs"[\s\S]*?拷贝/.test(popupHtml), '调试入口位于独立分组并使用拷贝文案');
 assert(/<details class="setting-group" data-setting-group="sync">[\s\S]*?<summary class="setting-group-title">同步<\/summary>[\s\S]*?id="browserSyncEnabled"[\s\S]*?id="exportConfig"[\s\S]*?id="importConfig"/.test(popupHtml), '同步分组默认收起并包含浏览器同步开关与配置导入导出');
+assert(/function formatSyncTimeLabel[\s\S]*?getFullYear\(\)/.test(popupJs), '已同步时间格式化包含年份');
+assert(!/flashMiniButtonLabel\([^)]*(?:已导出|已导入)/.test(popupJs) && /flashMiniButtonLabel\(exportConfigBtn,\s*'成功',\s*'导出',\s*'success'\)/.test(popupJs) && /flashMiniButtonLabel\(importConfigBtn,\s*'成功',\s*'导入',\s*'success'\)/.test(popupJs), '导出/导入按钮反馈保持等长两字并附带结果状态');
+assert(/\.sync-actions \.btn-mini\.is-success\s*{[\s\S]*?--accent[\s\S]*?--accent-soft/.test(popupHtml) && /\.sync-actions \.btn-mini\.is-fail\s*{[\s\S]*?--state-fail/.test(popupHtml), '同步备份按钮成功与失败反馈遵循主题状态 token');
+assert(/\.sync-status-text\s*{[\s\S]*?color:\s*var\(--text-3\)/.test(popupHtml) && !/--text-dim/.test(popupHtml), '同步状态说明文字使用已定义的 --text-3 低对比度 token');
 assert(/settingGroups\.forEach\(group => \{[\s\S]*?group\.addEventListener\('toggle'/.test(popupJs), '设置分组支持互斥展开');
 assert(/group\.dataset\.settingGroup\s*===\s*'watch'[\s\S]*requestAnimationFrame\(updateWatchRulesScrollHint\)/.test(popupJs), '首次展开特关分组后重新计算规则列表渐隐状态');
 const settingsInnerRule = popupHtml.match(/\.settings-inner\s*{([\s\S]*?)}/i)?.[1] || '';

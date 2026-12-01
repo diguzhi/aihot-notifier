@@ -2037,6 +2037,7 @@ chrome.alarms.onAlarm.addListener((alarm) => {
   if (alarm.name === ALARM_NAME) {
     return runMigratedStateMutation(async () => {
       const watchCycle = { attempted: new Set(), sent: 0 };
+      await runPostCommitSideEffect('alarm pending config sync flush', flushPendingConfigSync);
       await pollForUpdatesInternal(watchCycle);
       return checkWatchRemindersInternal(getCycleWatchNotificationBudget(watchCycle.sent), watchCycle);
     });
@@ -2045,7 +2046,6 @@ chrome.alarms.onAlarm.addListener((alarm) => {
 
 const syncProviderRegistry = createProviderRegistry([createChromeSyncProvider()]);
 let configSyncDebounceTimer = null;
-let applyingRemoteConfig = false;
 
 function getClientVersion() {
   try {
@@ -2072,7 +2072,7 @@ function getActiveSyncProvider(syncState) {
   return syncProviderRegistry.get(syncState.activeProvider);
 }
 
-async function applyIncomingConfigSettings(nextSettings, options = {}) {
+async function commitIncomingConfigSettings(nextSettings, options = {}) {
   const normalized = normalizeSyncSettings(nextSettings);
   const prevRaw = await chrome.storage.local.get(SYNC_CONFIG_KEYS);
   const prev = normalizeSyncSettings(prevRaw);
@@ -2086,34 +2086,40 @@ async function applyIncomingConfigSettings(nextSettings, options = {}) {
   const badgeChanged = prev.historyDays !== normalized.historyDays || prev.watchOnly !== normalized.watchOnly || feedModeChanged || watchRulesChanged;
 
   const { watchRules: nextWatchRules, ...otherSettings } = normalized;
-  applyingRemoteConfig = true;
-  try {
-    await chrome.storage.local.set(otherSettings);
-    if (watchRulesChanged) {
-      await saveWatchRules(nextWatchRules);
-    } else if (!Array.isArray(prevRaw.watchRules)) {
-      await chrome.storage.local.set({ watchRules: nextWatchRules });
-    }
-    await writeConfigSyncState({
-      localUpdatedAt: updatedAt,
-      lastSyncAt: options.markSynced === false ? undefined : now,
-      lastSyncedHash: options.markSynced === false ? undefined : nextHash,
-      lastError: ''
-    });
-  } finally {
-    applyingRemoteConfig = false;
+  await chrome.storage.local.set(otherSettings);
+  if (watchRulesChanged) {
+    await saveWatchRules(nextWatchRules);
+  } else if (!Array.isArray(prevRaw.watchRules)) {
+    await chrome.storage.local.set({ watchRules: nextWatchRules });
   }
+  await writeConfigSyncState({
+    localUpdatedAt: updatedAt,
+    lastSyncAt: options.markSynced === false ? undefined : now,
+    lastSyncedHash: options.markSynced === false ? undefined : nextHash,
+    pendingPush: options.markSynced === false,
+    lastError: ''
+  });
 
-  if (alarmChanged) {
-    await runPostCommitSideEffect('sync config alarm update', setupAlarm);
+  return {
+    settings: normalized,
+    alarmChanged,
+    feedModeChanged,
+    badgeChanged
+  };
+}
+
+// Must be called OUTSIDE stateMutationQueue to avoid re-entrant deadlock with resetAndPoll.
+async function runConfigPostCommitEffects(effects) {
+  if (!effects) return;
+  if (effects.alarmChanged) {
+    await runPostCommitSideEffect('sync config alarm update', () => runMigratedStateMutation(setupAlarm));
   }
-  if (feedModeChanged) {
-    await runPostCommitSideEffect('sync config feedMode update', () => resetAndPoll(normalized.feedMode));
+  if (effects.feedModeChanged) {
+    await runPostCommitSideEffect('sync config feedMode update', () => resetAndPoll(effects.settings.feedMode));
   }
-  if (badgeChanged) {
+  if (effects.badgeChanged) {
     await runPostCommitSideEffect('sync config badge update', updateBadge);
   }
-  return normalized;
 }
 
 async function pushLocalConfigToSync(options = {}) {
@@ -2125,7 +2131,7 @@ async function pushLocalConfigToSync(options = {}) {
 
   const localRaw = await chrome.storage.local.get(SYNC_CONFIG_KEYS);
   const localHash = computeSettingsHash(localRaw);
-  if (!options.force && syncState.lastSyncedHash && localHash === syncState.lastSyncedHash) {
+  if (!options.force && !syncState.pendingPush && syncState.lastSyncedHash && localHash === syncState.lastSyncedHash) {
     return { ok: true, skipped: true, reason: 'unchanged' };
   }
 
@@ -2141,12 +2147,13 @@ async function pushLocalConfigToSync(options = {}) {
       localUpdatedAt: snapshot.updatedAt,
       lastSyncAt: now,
       lastSyncedHash: pushed.revision || localHash,
+      pendingPush: false,
       lastError: ''
     });
     return { ok: true, syncState: nextState, revision: pushed.revision || localHash };
   } catch (e) {
     const errorMessage = e && e.message ? e.message : '配置同步失败';
-    await writeConfigSyncState({ lastError: errorMessage });
+    await writeConfigSyncState({ lastError: errorMessage, pendingPush: true });
     console.warn('[AI HOT] config sync push failed:', e);
     return { ok: false, error: errorMessage };
   }
@@ -2163,12 +2170,18 @@ function scheduleDebouncedConfigSync() {
   }, SYNC_DEBOUNCE_MS);
 }
 
-async function reconcileConfigSync() {
+async function flushPendingConfigSync() {
+  const syncState = await readConfigSyncState();
+  if (!syncState.enabled || !syncState.pendingPush) return { ok: true, skipped: true };
+  return pushLocalConfigToSync();
+}
+
+async function reconcileConfigSyncInternal() {
   const syncState = await readConfigSyncState();
   const provider = getActiveSyncProvider(syncState);
-  if (!provider) return { ok: true, action: 'disabled' };
+  if (!provider) return { ok: true, action: 'disabled', effects: null };
   const status = await provider.getStatus();
-  if (!status || !status.available) return { ok: true, action: 'unavailable' };
+  if (!status || !status.available) return { ok: true, action: 'unavailable', effects: null };
 
   try {
     const localRaw = await chrome.storage.local.get(SYNC_CONFIG_KEYS);
@@ -2181,66 +2194,92 @@ async function reconcileConfigSync() {
 
     if (decision.action === 'push') {
       const result = await pushLocalConfigToSync({ force: true, updatedAt: syncState.localUpdatedAt || new Date().toISOString() });
-      return { ok: result.ok, action: 'push', reason: decision.reason };
+      return { ok: result.ok, action: 'push', reason: decision.reason, effects: null };
     }
     if (decision.action === 'pull' && remote) {
-      await applyIncomingConfigSettings(remote.snapshot.settings, {
+      const effects = await commitIncomingConfigSettings(remote.snapshot.settings, {
         updatedAt: remote.snapshot.updatedAt,
         syncedHash: remote.revision,
         markSynced: true
       });
-      return { ok: true, action: 'pull', reason: decision.reason };
+      return { ok: true, action: 'pull', reason: decision.reason, effects };
     }
-    if (remote && (!syncState.lastSyncedHash || syncState.lastError)) {
+    if (remote && (!syncState.lastSyncedHash || syncState.lastError || syncState.pendingPush)) {
       await writeConfigSyncState({
         lastSyncAt: new Date().toISOString(),
         lastSyncedHash: remote.revision || decision.localHash,
+        pendingPush: false,
         lastError: ''
       });
     }
-    return { ok: true, action: 'noop', reason: decision.reason };
+    return { ok: true, action: 'noop', reason: decision.reason, effects: null };
   } catch (e) {
     const errorMessage = e && e.message ? e.message : '同步检查失败';
     await writeConfigSyncState({ lastError: errorMessage });
     console.warn('[AI HOT] reconcile config sync failed:', e);
-    return { ok: false, error: errorMessage };
+    return { ok: false, error: errorMessage, effects: null };
   }
 }
 
-async function handleRemoteSyncChange(changes) {
-  if (!changes || !changes[SYNC_META_KEY]) return { ok: true, skipped: true };
+async function reconcileConfigSync() {
+  const result = await runMigratedStateMutation(reconcileConfigSyncInternal);
+  if (result && result.effects) {
+    await runConfigPostCommitEffects(result.effects);
+  }
+  return result;
+}
+
+async function handleRemoteSyncChangeInternal(changes) {
+  if (!changes || !changes[SYNC_META_KEY]) return { ok: true, skipped: true, effects: null };
   const syncState = await readConfigSyncState();
   if (!syncState.enabled || syncState.activeProvider !== 'chrome-sync') {
-    return { ok: true, skipped: true };
+    return { ok: true, skipped: true, effects: null };
   }
   const provider = getActiveSyncProvider(syncState);
-  if (!provider) return { ok: true, skipped: true };
+  if (!provider) return { ok: true, skipped: true, effects: null };
 
   try {
     const remote = await provider.pull();
-    if (!remote || !remote.snapshot) return { ok: true, skipped: true };
+    if (!remote || !remote.snapshot) return { ok: true, skipped: true, effects: null };
+    if (syncState.lastSyncedHash && remote.revision === syncState.lastSyncedHash) {
+      return { ok: true, skipped: true, reason: 'self-echo', effects: null };
+    }
+    const remoteMs = Date.parse(remote.snapshot.updatedAt || '');
+    const localMs = Date.parse(syncState.localUpdatedAt || '');
+    if (syncState.pendingPush && Number.isFinite(localMs) && (!Number.isFinite(remoteMs) || localMs > remoteMs)) {
+      return { ok: true, skipped: true, reason: 'local-pending-newer', effects: null };
+    }
     const localRaw = await chrome.storage.local.get(SYNC_CONFIG_KEYS);
     const localHash = computeSettingsHash(localRaw);
     if (remote.revision === localHash) {
       await writeConfigSyncState({
         lastSyncAt: new Date().toISOString(),
         lastSyncedHash: remote.revision,
+        pendingPush: false,
         lastError: ''
       });
-      return { ok: true, skipped: true, reason: 'unchanged' };
+      return { ok: true, skipped: true, reason: 'unchanged', effects: null };
     }
-    await applyIncomingConfigSettings(remote.snapshot.settings, {
+    const effects = await commitIncomingConfigSettings(remote.snapshot.settings, {
       updatedAt: remote.snapshot.updatedAt,
       syncedHash: remote.revision,
       markSynced: true
     });
-    return { ok: true, applied: true };
+    return { ok: true, applied: true, effects };
   } catch (e) {
     const errorMessage = e && e.message ? e.message : '拉取云端配置失败';
     await writeConfigSyncState({ lastError: errorMessage });
     console.warn('[AI HOT] remote sync apply failed:', e);
-    return { ok: false, error: errorMessage };
+    return { ok: false, error: errorMessage, effects: null };
   }
+}
+
+async function handleRemoteSyncChange(changes) {
+  const result = await runMigratedStateMutation(() => handleRemoteSyncChangeInternal(changes));
+  if (result && result.effects) {
+    await runConfigPostCommitEffects(result.effects);
+  }
+  return result;
 }
 
 async function importConfigSnapshotFromRaw(raw) {
@@ -2248,20 +2287,28 @@ async function importConfigSnapshotFromRaw(raw) {
   if (!parsed.ok) {
     return { ok: false, error: parsed.error };
   }
-  const now = new Date().toISOString();
-  const settings = await applyIncomingConfigSettings(parsed.snapshot.settings, {
-    updatedAt: now,
-    markSynced: false
+  const outcome = await runMigratedStateMutation(async () => {
+    const now = new Date().toISOString();
+    const effects = await commitIncomingConfigSettings(parsed.snapshot.settings, {
+      updatedAt: now,
+      markSynced: false
+    });
+    const pushResult = await pushLocalConfigToSync({ force: true, updatedAt: now });
+    const syncState = await readConfigSyncState();
+    return {
+      ok: true,
+      settings: effects.settings,
+      effects,
+      warning: parsed.warning || '',
+      syncError: pushResult && pushResult.ok === false ? pushResult.error : '',
+      syncState
+    };
   });
-  const pushResult = await pushLocalConfigToSync({ force: true, updatedAt: now });
-  const syncState = await readConfigSyncState();
-  return {
-    ok: true,
-    settings,
-    warning: parsed.warning || '',
-    syncError: pushResult && pushResult.ok === false ? pushResult.error : '',
-    syncState
-  };
+  if (outcome && outcome.effects) {
+    await runConfigPostCommitEffects(outcome.effects);
+  }
+  const { effects: _effects, ...publicOutcome } = outcome;
+  return publicOutcome;
 }
 
 async function setupAlarm() {
@@ -2275,7 +2322,6 @@ async function setupAlarm() {
 async function handleInstalled(details) {
   console.log(`[AI HOT] extension ${details.reason}`);
   await migrateReadAllBefore();
-  await runPostCommitSideEffect('initial config sync', reconcileConfigSync);
   if (details.reason === 'install') {
     try {
       const {
@@ -2310,18 +2356,19 @@ async function handleInstalled(details) {
   await setupAlarm();
 }
 
-chrome.runtime.onInstalled.addListener((details) => runMigratedStateMutation(() => handleInstalled(details)));
+chrome.runtime.onInstalled.addListener((details) => runMigratedStateMutation(() => handleInstalled(details)).then(() => runPostCommitSideEffect('initial config sync', reconcileConfigSync)));
 
 chrome.runtime.onStartup.addListener(() => runMigratedStateMutation(async () => {
   await migrateReadAllBefore();
-  await runPostCommitSideEffect('startup config sync', reconcileConfigSync);
   await runPostCommitSideEffect('startup badge update', updateBadge);
   await recoverAllFeedContinuationStatus();
   await setupAlarm();
-}));
+}).then(() => runPostCommitSideEffect('startup config sync', reconcileConfigSync)));
 
-void runMigratedStateMutation(recoverAllFeedContinuationStatus)
-  .catch(e => console.warn('[AI HOT] failed to initialize canonical history:', e));
+void runMigratedStateMutation(async () => {
+  await recoverAllFeedContinuationStatus();
+  await runPostCommitSideEffect('sw wake pending config sync flush', flushPendingConfigSync);
+}).catch(e => console.warn('[AI HOT] failed to initialize canonical history:', e));
 
 chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
   if (msg.type === 'openItem') {
@@ -2394,20 +2441,23 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     return true;
   }
   if (msg.type === 'setBrowserSyncEnabled') {
-    runMigratedStateMutation(async () => {
+    (async () => {
       const enabled = msg.enabled === true;
-      await writeConfigSyncState({ enabled, lastError: '' });
+      await runMigratedStateMutation(() => writeConfigSyncState({ enabled, lastError: '' }));
+      let reconciledAction = 'disabled';
       if (enabled) {
-        await reconcileConfigSync();
+        const res = await reconcileConfigSync();
+        reconciledAction = res && res.action ? res.action : 'noop';
       }
-      return readConfigSyncState();
-    })
-      .then(syncState => sendResponse({ ok: true, syncState }))
+      const syncState = await runMigratedStateMutation(readConfigSyncState);
+      return { ok: true, syncState, reconciledAction };
+    })()
+      .then(result => sendResponse(result))
       .catch((e) => sendResponse({ ok: false, error: e.message }));
     return true;
   }
   if (msg.type === 'importConfigSnapshot') {
-    runMigratedStateMutation(() => importConfigSnapshotFromRaw(msg.raw))
+    importConfigSnapshotFromRaw(msg.raw)
       .then(result => sendResponse(result))
       .catch((e) => sendResponse({ ok: false, error: e.message }));
     return true;
@@ -2418,7 +2468,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
 chrome.storage.onChanged.addListener((changes, areaName) => {
   if (areaName === 'sync') {
     if (changes && changes[SYNC_META_KEY]) {
-      runMigratedStateMutation(() => handleRemoteSyncChange(changes))
+      handleRemoteSyncChange(changes)
         .catch(e => console.warn('[AI HOT] failed to handle remote config sync:', e));
     }
     return;
@@ -2428,9 +2478,23 @@ chrome.storage.onChanged.addListener((changes, areaName) => {
     runMigratedStateMutation(updateBadge)
       .catch(e => console.warn('[AI HOT] failed to update badge:', e));
   }
-  if (!applyingRemoteConfig && SYNC_CONFIG_KEYS.some(key => Object.prototype.hasOwnProperty.call(changes, key))) {
-    writeConfigSyncState({ localUpdatedAt: new Date().toISOString() })
-      .then(() => scheduleDebouncedConfigSync())
+  if (SYNC_CONFIG_KEYS.some(key => Object.prototype.hasOwnProperty.call(changes, key))) {
+    runMigratedStateMutation(async () => {
+      const syncState = await readConfigSyncState();
+      const localRaw = await chrome.storage.local.get(SYNC_CONFIG_KEYS);
+      const localHash = computeSettingsHash(localRaw);
+      if (syncState.lastSyncedHash && localHash === syncState.lastSyncedHash) {
+        return false;
+      }
+      await writeConfigSyncState({
+        localUpdatedAt: new Date().toISOString(),
+        pendingPush: true
+      });
+      return syncState.enabled;
+    })
+      .then(shouldSchedule => {
+        if (shouldSchedule) scheduleDebouncedConfigSync();
+      })
       .catch(e => console.warn('[AI HOT] failed to schedule config sync:', e));
   }
 });
@@ -2441,10 +2505,11 @@ if (typeof module === 'object' && module.exports) {
     migrateCanonicalHistoryState,
     boundCanonicalStorageState,
     persistCanonicalState,
-    reconcileConfigSyncForTest: () => runMigratedStateMutation(reconcileConfigSync),
-    handleRemoteSyncChangeForTest: changes => runMigratedStateMutation(() => handleRemoteSyncChange(changes)),
-    importConfigSnapshotForTest: raw => runMigratedStateMutation(() => importConfigSnapshotFromRaw(raw)),
+    reconcileConfigSyncForTest: () => reconcileConfigSync(),
+    handleRemoteSyncChangeForTest: changes => handleRemoteSyncChange(changes),
+    importConfigSnapshotForTest: raw => importConfigSnapshotFromRaw(raw),
     pushLocalConfigToSyncForTest: options => runMigratedStateMutation(() => pushLocalConfigToSync(options)),
+    flushPendingConfigSyncForTest: () => runMigratedStateMutation(flushPendingConfigSync),
     resetAndPollForTest(feedMode, capabilities = {}) {
       const generation = ++sourceSwitchGeneration;
       return ensureCanonicalHistoryMigration()
