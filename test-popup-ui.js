@@ -568,9 +568,9 @@ assert(hasDeclaration(watchBadgeRule, 'background', /color-mix\(in srgb, var\(--
 assert(hasDeclaration(watchBadgeRule, 'border-radius', '3px'), '特关标签使用与分类一致的圆角长方形');
 assert(hasDeclaration(watchBadgeRule, 'font-weight', '500'), '特关标签使用与分类一致的字重');
 assert(hasDeclaration(watchBadgeRule, 'padding', '1px 6px'), '特关标签使用与分类一致的内边距');
-assert(hasDeclaration(watchBadgeRule, 'font-size', /max\(10px, calc\(var\(--fs-meta, 12px\) - 2px\)\)/), '特关标签字号跟随字号设置');
+assert(hasDeclaration(watchBadgeRule, 'font-size', /var\(--fs-tag,\s*10px\)/), '特关标签字号跟随字号设置');
 const catTagRule = popupHtml.match(/\.cat-tag\s*{([\s\S]*?)}/i)?.[1] || '';
-assert(hasDeclaration(catTagRule, 'font-size', /max\(10px, calc\(var\(--fs-meta, 12px\) - 2px\)\)/), '分类标签字号跟随字号设置');
+assert(hasDeclaration(catTagRule, 'font-size', /var\(--fs-tag,\s*10px\)/), '分类标签字号跟随字号设置');
 assert(!/box-shadow\s*:/.test(watchBadgeRule), '特关标签不使用额外立体效果，保持与分类协调');
 const itemHoverRule = popupHtml.match(/\.item:hover\s*{([\s\S]*?)}/i)?.[1] || '';
 assert(hasDeclaration(itemHoverRule, 'background', /color-mix\(in srgb, var\(--bg-item-hover\) 88%, #000\)/), '条目 hover 使用轻微压暗反馈');
@@ -739,6 +739,7 @@ assert(!readDeclaration(itemRule, 'contain-intrinsic-size'), '历史条目不使
 assert(!/settings-transitioning/.test(popupHtml), '设置过渡不切换条目布局状态');
 assert(!/settingsTransitionEpoch|settingsTransitionScrollTop/.test(popupJs), '设置过渡不保存和校正条目滚动位置');
 const itemTitleRule = popupHtml.match(/\n\s*\.item-title\s*{([\s\S]*?)}/i)?.[1] || '';
+const itemSummaryRule = popupHtml.match(/\n\s*\.item-summary\s*{([\s\S]*?)}/i)?.[1] || '';
 const unreadTitleRule = popupHtml.match(/\.item\.unread\s+\.item-title\s*{([\s\S]*?)}/i)?.[1] || '';
 const skeletonItemRule = popupHtml.match(/\.skeleton-item\s*{([\s\S]*?)}/i)?.[1] || '';
 const skeletonTitleRule = popupHtml.match(/\.skeleton-title\s*{([\s\S]*?)}/i)?.[1] || '';
@@ -748,23 +749,27 @@ const sizeRules = [...popupHtml.matchAll(/\[data-size="([^"]+)"\]\s*{([^}]*)}/g)
 const expectedSkeletonMetaHeights = {
   small: '10px',
   medium: '10px',
-  large: '11px',
-  xlarge: '12px',
-  xxlarge: '13px'
+  large: '10px',
+  xlarge: '11px',
+  xxlarge: '12px'
 };
 assert(hasDeclaration(itemTitleRule, 'font-weight', '500'), '标题字重恒定 500，已读未读切换不改字重以避免行盒重排位移');
+assert(hasDeclaration(itemTitleRule, 'line-height', /round\(1\.45em,\s*1px\)/) && hasDeclaration(itemTitleRule, '-webkit-line-clamp', '6'), '标题使用整数像素行高 1.45 并放宽至 6 行上限');
+assert(hasDeclaration(itemSummaryRule, 'margin-top', '5px') && hasDeclaration(itemSummaryRule, 'line-height', /round\(1\.6em,\s*1px\)/) && hasDeclaration(itemSummaryRule, '-webkit-line-clamp', '15'), '摘要使用 5px 顶距、整数像素行高 1.6 与 15 行上限');
 assert(!/font-weight\s*:/.test(unreadTitleRule), '未读标题不覆写字重，仅靠颜色区分，防止 unread→read 时标题重排');
+assert(hasDeclaration(itemRule, 'padding', /var\(--item-pad-y,\s*12px\)\s+12px/), '列表条目上下留白随字号呼吸，左右保持 12px');
 assert(hasDeclaration(itemRule, 'user-select', 'none'), '列表条目整体不可选，避免标题摘要出现文本光标');
 assert(hasDeclaration(itemRule, 'border-bottom', /1px\s+solid\s+var\(--border\)/), '列表条目分割线使用 1px 且与主题主边框色保持一致');
 assert(!/--item-divider-shadow\s*:/.test(itemRule), '列表条目不使用 inset shadow 分割线变量');
 assert(!/box-shadow\s*:\s*var\(--item-divider-shadow\)/i.test(itemRule), '列表条目默认不使用 inset shadow 分割线');
+assert(hasDeclaration(skeletonItemRule, 'padding', /var\(--item-pad-y,\s*12px\)\s+12px/), '加载态条目留白与真实条目同步');
 assert(hasDeclaration(skeletonItemRule, 'border-bottom', /1px\s+solid\s+var\(--border\)/), '加载态条目分割线使用 1px 且与主题主边框色保持一致');
 assert(!/box-shadow\s*:/.test(skeletonItemRule), '加载态条目不使用 inset shadow 分割线');
 assert(!/\.skeleton-item:last-child\s*{[^}]*box-shadow:\s*none/i.test(popupHtml), '加载态不额外覆盖末项分割线，保持回滚版本');
-assert(sizeRules.length === 5 && sizeRules.every(([, , body]) => /--skeleton-title-h\s*:/.test(body) && /--skeleton-summary-h\s*:/.test(body) && /--skeleton-meta-h\s*:/.test(body)), '五档字号都定义随字号缩放的骨架高度');
+assert(sizeRules.length === 5 && sizeRules.every(([, , body]) => /--fs-tag\s*:/.test(body) && /--item-pad-y\s*:/.test(body) && /--skeleton-title-h\s*:/.test(body) && /--skeleton-summary-h\s*:/.test(body) && /--skeleton-meta-h\s*:/.test(body)), '五档字号都定义标签字号、纵向留白和随字号缩放的骨架高度');
 assert(sizeRules.every(([, size, body]) => hasDeclaration(body, '--skeleton-meta-h', expectedSkeletonMetaHeights[size])), '五档骨架元信息高度使用随字号缩放的 cap-height 细条');
 assert(hasDeclaration(skeletonTitleRule, 'height', /var\(--skeleton-title-h\)/), '骨架标题使用字号对应高度');
-assert(hasDeclaration(skeletonSummaryRule, 'height', /var\(--skeleton-summary-h\)/) && hasDeclaration(skeletonSummaryRule, 'margin-top', '4px'), '骨架摘要匹配真实摘要行高与间距');
+assert(hasDeclaration(skeletonSummaryRule, 'height', /var\(--skeleton-summary-h\)/) && hasDeclaration(skeletonSummaryRule, 'margin-top', '5px'), '骨架摘要匹配真实摘要行高与间距');
 assert(hasDeclaration(skeletonMetaRule, 'height', /var\(--skeleton-meta-h\)/) && hasDeclaration(skeletonMetaRule, 'margin-top', '8px'), '骨架元信息匹配真实元信息行高与间距');
 assert(/\.settings-inner\s*{[\s\S]*?max-height:[\s\S]*?overflow-y:\s*auto/.test(popupHtml), '设置面板内容可滚动');
 console.log('\n[popup首帧初始化顺序]');

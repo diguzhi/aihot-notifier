@@ -156,14 +156,14 @@
       --brand-hot-dot: #e40012;
       --brand-hot-glow: rgba(228,0,18,0.30);
     }
-    /* Summaries are the longest reading text (median about 130 characters, four lines), so they sit
-       one step (1px) above the meta line instead of sharing its size. Title sizes are unchanged:
-       1px above summaries up to large, 2px and 3px at xlarge and xxlarge. */
-    [data-size="small"] { --fs-base: 13px; --fs-title: 13px; --fs-summary: 12px; --fs-meta: 11px; --item-pad: 12px; --skeleton-title-h: 13px; --skeleton-summary-h: 12px; --skeleton-meta-h: 10px; }
-    [data-size="medium"] { --fs-base: 14px; --fs-title: 14px; --fs-summary: 13px; --fs-meta: 12px; --item-pad: 12px; --skeleton-title-h: 14px; --skeleton-summary-h: 13px; --skeleton-meta-h: 10px; }
-    [data-size="large"] { --fs-base: 15px; --fs-title: 15px; --fs-summary: 14px; --fs-meta: 13px; --item-pad: 12px; --skeleton-title-h: 15px; --skeleton-summary-h: 14px; --skeleton-meta-h: 11px; }
-    [data-size="xlarge"] { --fs-base: 17px; --fs-title: 17px; --fs-summary: 15px; --fs-meta: 14px; --item-pad: 12px; --skeleton-title-h: 17px; --skeleton-summary-h: 15px; --skeleton-meta-h: 12px; }
-    [data-size="xxlarge"] { --fs-base: 19px; --fs-title: 19px; --fs-summary: 16px; --fs-meta: 15px; --item-pad: 12px; --skeleton-title-h: 19px; --skeleton-summary-h: 16px; --skeleton-meta-h: 13px; }
+    /* Summaries carry the main reading load (median ~130 chars), so they anchor the scale at
+       13-17px while meta stays 2-3px smaller (11-14px). Titles lead summaries by 1px (2px at
+       xxlarge) and vertical item padding breathes with font size while horizontal stays 12px. */
+    [data-size="small"] { --fs-base: 14px; --fs-title: 14px; --fs-summary: 13px; --fs-meta: 11px; --fs-tag: 10px; --item-pad-y: 11px; --skeleton-title-h: 14px; --skeleton-summary-h: 13px; --skeleton-meta-h: 10px; }
+    [data-size="medium"] { --fs-base: 15px; --fs-title: 15px; --fs-summary: 14px; --fs-meta: 12px; --fs-tag: 10px; --item-pad-y: 12px; --skeleton-title-h: 15px; --skeleton-summary-h: 14px; --skeleton-meta-h: 10px; }
+    [data-size="large"] { --fs-base: 16px; --fs-title: 16px; --fs-summary: 15px; --fs-meta: 12px; --fs-tag: 11px; --item-pad-y: 13px; --skeleton-title-h: 16px; --skeleton-summary-h: 15px; --skeleton-meta-h: 10px; }
+    [data-size="xlarge"] { --fs-base: 17px; --fs-title: 17px; --fs-summary: 16px; --fs-meta: 13px; --fs-tag: 11px; --item-pad-y: 14px; --skeleton-title-h: 17px; --skeleton-summary-h: 16px; --skeleton-meta-h: 11px; }
+    [data-size="xxlarge"] { --fs-base: 19px; --fs-title: 19px; --fs-summary: 17px; --fs-meta: 14px; --fs-tag: 12px; --item-pad-y: 15px; --skeleton-title-h: 19px; --skeleton-summary-h: 17px; --skeleton-meta-h: 12px; }
 
     :root {
       --control-size: 30px;
@@ -213,7 +213,7 @@
       display: flex;
       flex-direction: column;
       font-family: var(--ff-body, sans-serif);
-      font-size: var(--fs-base, 14px);
+      font-size: var(--fs-base, 15px);
       font-weight: 400;
       color: var(--text);
       background: var(--bg);
@@ -1125,7 +1125,7 @@
     }
 
     .watch-badge {
-      font-size: max(10px, calc(var(--fs-meta, 12px) - 2px));
+      font-size: var(--fs-tag, 10px);
       font-weight: 500;
       line-height: 1.4;
       line-height: round(1.4em, 1px);
@@ -1156,7 +1156,7 @@
     }
 
     .skeleton-item {
-      padding: var(--item-pad, 12px);
+      padding: var(--item-pad-y, 12px) 12px;
       border-bottom: 1px solid var(--border);
     }
 
@@ -1168,7 +1168,7 @@
     }
 
     .skeleton-title { width: 78%; height: var(--skeleton-title-h); }
-    .skeleton-summary { width: 94%; height: var(--skeleton-summary-h); margin-top: 4px; }
+    .skeleton-summary { width: 94%; height: var(--skeleton-summary-h); margin-top: 5px; }
     .skeleton-meta { width: 36%; height: var(--skeleton-meta-h); margin-top: 8px; }
 
     .skeleton-item:nth-child(2) .skeleton-title { width: 66%; }
@@ -1185,7 +1185,7 @@
     .item {
       display: flex;
       align-items: flex-start;
-      padding: var(--item-pad, 12px);
+      padding: var(--item-pad-y, 12px) 12px;
       border-bottom: 1px solid var(--border);
       cursor: pointer;
       user-select: none;
@@ -1248,9 +1248,9 @@
     }
 
     /* Category tag */
-    /* Follows the font-size setting, two steps below the meta text, never under 10px. */
+    /* Follows --fs-tag across font-size presets (10-12px). */
     .cat-tag {
-      font-size: max(10px, calc(var(--fs-meta, 12px) - 2px));
+      font-size: var(--fs-tag, 10px);
       font-weight: 500;
       line-height: 1.4;
       line-height: round(1.4em, 1px);
@@ -1273,16 +1273,16 @@
     }
 
     .item-title {
-      font-size: var(--fs-title, 14px);
+      font-size: var(--fs-title, 15px);
       font-weight: 500;
       /* Whole-pixel line boxes keep the line pitch even at 100% zoom; the unitless value is the
          fallback where round() is unsupported. pretty avoids one- or two-character last lines. */
-      line-height: 1.5;
-      line-height: round(1.5em, 1px);
+      line-height: 1.45;
+      line-height: round(1.45em, 1px);
       text-wrap: pretty;
       color: var(--text);
       display: -webkit-box;
-      -webkit-line-clamp: 3;
+      -webkit-line-clamp: 6;
       -webkit-box-orient: vertical;
       overflow: hidden;
     }
@@ -1299,16 +1299,16 @@
       color: var(--text-unread-3, var(--text-3));
     }
 
-    /* Title and summary read as one block (4px), the meta line sits apart from it (8px). */
+    /* Title and summary read as one block (5px), the meta line sits apart from it (8px). */
     .item-summary {
-      margin-top: 4px;
-      font-size: var(--fs-summary, 13px);
-      line-height: 1.7;
-      line-height: round(1.7em, 1px);
+      margin-top: 5px;
+      font-size: var(--fs-summary, 14px);
+      line-height: 1.6;
+      line-height: round(1.6em, 1px);
       text-wrap: pretty;
       color: var(--text-2);
       display: -webkit-box;
-      -webkit-line-clamp: 7;
+      -webkit-line-clamp: 15;
       -webkit-box-orient: vertical;
       overflow: hidden;
     }
