@@ -73,7 +73,7 @@ node screenshot.mjs
 - 特关规则项首行保持 `来源 / 作者 / 停用 / 删除` 同行：来源完整显示，作者在操作按钮前省略；关键词只在存在时另起一行并横向展开，不为空关键词预留位置。
 - 除输入框外，弹窗内其它交互区域不应出现文本插入光标。
 - 按压反馈与结果动效分属性：按压缩放独占 `transform`（`:active` transition），结果动效只动颜色、底色和透明度，不在 keyframes 里写 transform，避免确认早于或晚于松手时互相打断。按下 80ms（`--motion-press`）、回弹 120ms（`--motion-release`），均为 ease-out；颜色过渡仍用 `--motion-tap`。刷新按钮同样按压缩放，加载与结果状态下也保留按压过渡（125% 与 150% 缩放下，静止、旋转刹车中和切换内容源时按压均已手动验证无光栅偏移）。
-- 降低动态效果（`prefers-reduced-motion: reduce`）规则集中在 `popup.html` 样式表末尾的单个媒体查询块，靠源码顺序覆盖同优先级动效。只关闭位移、缩放、旋转、面板高度和循环闪烁；一次性的颜色/透明度结果反馈（按钮结果色、全部已读淡出、跳转与规则移动高亮）保留。
+- 降低动态效果（`prefers-reduced-motion: reduce`）规则集中在 `popup.html` 样式表末尾的单个媒体查询块，靠源码顺序覆盖同优先级动效。只关闭位移、缩放、旋转、面板高度和循环闪烁；一次性的颜色/透明度结果反馈（按钮结果色、全部已读淡出、状态栏重复错误高亮、跳转与规则移动高亮）保留。
 - 全部已读按钮确认动效：480ms ease-out，主题色只保持约 15%（约 70ms，约等于按下时长）后淡出，前半程即淡去大部分，不放大。点击后与列表乐观变为已读同步开始，不等待后台提交；提交失败时换成失败反馈并回滚条目。动效期间保持可见，结束后检查未读数再决定是否隐藏。
 
 ## 关键设计决策
@@ -93,6 +93,9 @@ node screenshot.mjs
 - `GET https://aihot.news/api/v1/items?mode={selected|all}&window=7d&limit=100&cursor={nextCursor}`：v1 items 端点。响应为 `{ items: [...], page: { hasMore: bool, nextCursor: string|null } }`；以 `page.hasMore` 和 `page.nextCursor` 驱动分页，`cursor` 视为 opaque，原样传回。条目来源使用 `source.name`，链接使用 `links.original`（优先打开）和 `links.aihot`（permalink / HTTPS 回退）。
 
 只有 items 分页未截断且 history 持久化成功后，才提交新的 URL 级 ETag / `lastItemsPollAt`。
+
+- **退避分级**：`pollBackoffScope` 分为 `'all'` 与 `'auto'`。仅 `429` 或含有效 `Retry-After` 头写入 `'all'`（同时限制自动轮询、手动刷新与切源，并透传冷却时间）；无 `Retry-After` 的 `5xx` 写入 `'auto'`（仅限制后台自动轮询；旧数据缺 `pollBackoffScope` 同样允许手动破冰）。并发失败不得将生效中的 `'all'` 锁降级为 `'auto'` 或缩短冷却时间；可选 `all` 后台续拉失败不递增全局 `failCount`。
+- **部分分页落盘**：多页拉取在第 2+ 页失败时，自动轮询与手动刷新先把已获前序页合并落盘并更新角标，但严格不提交 ETag 与 `lastItemsPollAt`；`resetAndPoll` 切源保持原子性。
 
 首页 304 不代表后续页未变化。自动轮询和手动刷新在完整拉取满 6 小时或 `lastItemsPollAt` 缺失时必须绕过 ETag 条件请求，并继续正常分页；304 不能推进补拉水位。API 归一化规则变更需通过独立 `apiNormalizationVersion` 一次性失效旧 ETag 和补拉水位，版本标记与失效操作同次写入，不重置 history、已读或特关数据。
 
@@ -122,6 +125,6 @@ Chrome 不允许扩展加载目录出现自建的下划线前缀文件（例如 
 
 ## 发布
 
-- GitHub: https://github.com/zandianyinzi/aihot-notifier
-- 隐私政策发布目标: https://zandianyinzi.github.io/aihot-notifier/privacy-policy.html （发布前确认可访问；推送不等于 Pages 已部署）
+- GitHub: https://github.com/diguzhi/aihot-notifier
+- 隐私政策发布目标: https://diguzhi.github.io/aihot-notifier/privacy-policy.html （发布前确认可访问；推送不等于 Pages 已部署）
 - Chrome Web Store 素材在 `store/` 目录

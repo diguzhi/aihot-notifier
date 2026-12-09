@@ -14,7 +14,7 @@
 </head>
 <body>
   <h1>AI HOT Notifier 隐私政策</h1>
-  <p class="date">最后更新：2026年9月17日</p>
+  <p class="date">最后更新：2026年12月9日</p>
 
   <h2>概述</h2>
   <p>AI HOT Notifier 是一款浏览器扩展，通过 aihot.news 的公开 API 获取 AI HOT 资讯并推送桌面通知。我们重视您的隐私，本扩展的设计原则是最小化数据使用。</p>
@@ -29,8 +29,8 @@
     <li>不与任何第三方共享数据</li>
   </ul>
 
-  <h2>本地存储</h2>
-  <p>扩展使用浏览器本地存储（包括 chrome.storage.local、chrome.storage.session 和 localStorage）保存以下数据，这些数据仅存在于您的设备上：</p>
+  <h2>本地存储与浏览器同步</h2>
+  <p>扩展使用浏览器本地存储（包括 chrome.storage.local、chrome.storage.session 和 localStorage）保存以下数据，这些数据仅存在于您的设备上，不会上传到开发者或第三方服务器：</p>
   <ul>
     <li>用户偏好设置（主题、字体、轮询间隔等）</li>
     <li>资讯历史记录（标题、链接、来源、时间）</li>
@@ -38,8 +38,8 @@
     <li>特关规则及提醒状态</li>
     <li>阅读位置和界面缓存</li>
   </ul>
-  <p>这些数据完全保存在本地，不会上传到任何服务器。</p>
-  <p>弹窗性能日志仅保存在本次弹窗内存和浏览器控制台中，不会自动上传；点击“拷贝日志”时会写入本机剪贴板。</p>
+  <p>浏览器同步功能默认开启（可在设置 → 同步中随时关闭），开启后仅通过浏览器内置的 <code>chrome.storage.sync</code> 在您同一浏览器账号的设备间同步 10 项偏好设置与特关规则，不同步资讯历史、已读状态、特关提醒记录或本地日志。手动导出/导入的配置备份 JSON 文件仅在本地读写。</p>
+  <p>弹窗性能日志仅保存在本次弹窗内存和浏览器控制台中，不会自动上传；点击“拷贝”时会写入本机剪贴板。</p>
 
   <h2>网络请求</h2>
   <p>扩展通过 GET 请求访问 aihot.news 的公开资讯 API，并可能使用 ETag 条件请求避免重复下载内容。请求不上传您的偏好、阅读记录、特关规则或本地日志。API 服务会收到正常网络连接所需的信息，例如 IP 地址。</p>
@@ -49,7 +49,7 @@
   <ul>
     <li><strong>alarms</strong>：用于定时轮询</li>
     <li><strong>notifications</strong>：用于推送桌面通知</li>
-    <li><strong>storage</strong>：用于本地保存设置和历史记录</li>
+    <li><strong>storage</strong>：用于本地保存设置和历史记录，以及在开启浏览器同步时通过 <code>chrome.storage.sync</code> 同步偏好设置与特关规则</li>
     <li><strong>host_permissions (https://aihot.news/*)</strong>：用于访问资讯 API</li>
   </ul>
 
