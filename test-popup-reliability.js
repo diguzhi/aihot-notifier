@@ -7,6 +7,8 @@ const assert = require('assert');
 const {
   createMutationQueue,
   createPopupStatusController,
+  formatRefreshErrorMessage,
+  formatFeedModeErrorMessage,
   createSettingsPanelController,
   createFeedModeSwitchController,
   createLatestWinsLoadController,
@@ -49,6 +51,80 @@ function testPopupStatusControllerKeepsErrorsVisible() {
   assert.deepStrictEqual(states.at(-1), { message: '刷新失败，请重试。', kind: 'error' }, '续拉结束不会覆盖较新的错误提示');
   status.show('');
   assert.deepStrictEqual(states.at(-1), { message: '', kind: '' }, '成功状态可清除旧错误');
+}
+
+function testFormatRefreshErrorMessage() {
+  const now = 1_700_000_000_000;
+  assert.strictEqual(
+    formatRefreshErrorMessage({ backoff: true, nextAllowedPollAt: new Date(now + 44_200).toISOString() }, now),
+    '刷新冷却中，请 45 秒后再试。',
+    '不足一分钟的冷却提示按向上取整秒数展示'
+  );
+  assert.strictEqual(
+    formatRefreshErrorMessage({ backoff: true, nextAllowedPollAt: new Date(now + 59_000).toISOString() }, now),
+    '刷新冷却中，请 59 秒后再试。',
+    '59 秒边界仍按秒数展示'
+  );
+  assert.strictEqual(
+    formatRefreshErrorMessage({ backoff: true, nextAllowedPollAt: new Date(now + 60_000).toISOString() }, now),
+    '刷新冷却中，请 1 分钟后再试。',
+    '60 秒边界切换为 1 分钟展示'
+  );
+  assert.strictEqual(
+    formatRefreshErrorMessage({ backoff: true, nextAllowedPollAt: new Date(now + 61_000).toISOString() }, now),
+    '刷新冷却中，请 2 分钟后再试。',
+    '61 秒边界按向上取整 2 分钟展示'
+  );
+  assert.strictEqual(
+    formatRefreshErrorMessage({ backoff: true, nextAllowedPollAt: new Date(now + 90_000).toISOString() }, now),
+    '刷新冷却中，请 2 分钟后再试。',
+    '超过一分钟的冷却提示按向上取整分钟数展示'
+  );
+  assert.strictEqual(
+    formatRefreshErrorMessage({ backoff: true, nextAllowedPollAt: new Date(now - 1000).toISOString() }, now),
+    '刷新冷却中，请稍后再试。',
+    '冷却时间戳已过期或缺失时回退为通用冷却文案'
+  );
+  assert.strictEqual(
+    formatRefreshErrorMessage({ backoff: false, nextAllowedPollAt: new Date(now + 45_000).toISOString() }, now),
+    '刷新失败，请 45 秒后再试。',
+    '首次触发限流失败时直接告知需要等待的时间'
+  );
+  assert.strictEqual(
+    formatRefreshErrorMessage({ partial: true }, now),
+    '已更新最新内容，部分历史加载失败。',
+    '部分分页落盘时告知用户已更新最新内容'
+  );
+  assert.strictEqual(
+    formatRefreshErrorMessage({ partial: true, nextAllowedPollAt: new Date(now + 45_000).toISOString() }, now),
+    '已更新最新内容，其余分页请 45 秒后再试。',
+    '部分分页落盘且触发限流时提示其余分页等待时间'
+  );
+  assert.strictEqual(
+    formatRefreshErrorMessage(new Error('network error'), now),
+    '刷新失败，请重试。',
+    '普通失败沿用常规重试提示'
+  );
+  assert.strictEqual(
+    formatFeedModeErrorMessage({ backoff: true, nextAllowedPollAt: new Date(now + 45_000).toISOString() }, now),
+    '刷新冷却中，请 45 秒后再试，已恢复原选择。',
+    '切源遇到冷却时提示剩余秒数与恢复原选择'
+  );
+  assert.strictEqual(
+    formatFeedModeErrorMessage({ backoff: true }, now),
+    '刷新冷却中，请稍后再试，已恢复原选择。',
+    '切源遇到无时间戳冷却时提示稍后再试与恢复原选择'
+  );
+  assert.strictEqual(
+    formatFeedModeErrorMessage({ backoff: false, nextAllowedPollAt: new Date(now + 45_000).toISOString() }, now),
+    '切换内容源失败，请 45 秒后再试，已恢复原选择。',
+    '切源首次触发限流时提示等待时间与恢复原选择'
+  );
+  assert.strictEqual(
+    formatFeedModeErrorMessage(new Error('network failed'), now),
+    '切换内容源失败，已恢复原选择。',
+    '切源普通失败沿用常规回滚提示'
+  );
 }
 
 function testSettingsPanelControllerFocusAndInertState() {
@@ -211,21 +287,28 @@ async function testFeedModeOptimisticProjectionAndLatestWins() {
 
   const failedRollbacks = [];
   const failedProjections = [];
+  const failureEvents = [];
+  const backoffUntil = new Date(Date.now() + 45_000).toISOString();
   const failingController = createFeedModeSwitchController({
     initialMode: 'selected',
     setDisabled: () => {},
-    sendChange: async () => ({ ok: false, error: 'network failed' }),
+    sendChange: async () => ({ ok: false, error: 'paused', status: 429, backoff: true, nextAllowedPollAt: backoffUntil }),
     loadProjection: async (mode, options) => failedProjections.push({ mode, ...options }),
     readCommittedMode: async () => 'selected',
     getFailCount: async () => 0,
     clearScrollPosition: () => {},
     rollback: async mode => failedRollbacks.push(mode),
     onSuccess: () => assert.fail('failed switch must not report success'),
-    onFailure: () => {}
+    onFailure: (context, error) => failureEvents.push({ context, error })
   });
-  await failingController.switchFeedMode('all');
+  await failingController.switchFeedMode('all', { tag: 'switch-ctx' });
   assert.deepStrictEqual(failedRollbacks, ['selected'], 'failed switch rereads authoritative mode and rolls back UI/cache only');
   assert.deepStrictEqual(failedProjections.map(entry => entry.mode), ['all', 'selected'], 'failure replaces optimistic projection with authoritative projection');
+  assert.strictEqual(failureEvents.length, 1);
+  assert.strictEqual(failureEvents[0].context.tag, 'switch-ctx');
+  assert.strictEqual(failureEvents[0].error.backoff, true, 'feed mode failure forwards structured backoff flag');
+  assert.strictEqual(failureEvents[0].error.nextAllowedPollAt, backoffUntil, 'feed mode failure forwards nextAllowedPollAt');
+  assert.strictEqual(failureEvents[0].error.status, 429, 'feed mode failure forwards positive HTTP status');
 }
 
 async function testStaleSwitchCannotInvalidateNewOptimisticLoad() {
@@ -327,11 +410,13 @@ async function testLatestWinsLoadCoalescing() {
   assert.strictEqual(reads, 1, 'coalesced storage burst performs one durable read');
   assert.deepStrictEqual(commits[0].data.history.map(item => item.id), ['selected'], 'load projects canonical history before commit callbacks');
   assert.strictEqual(commits[0].data.feedMode, 'selected', 'committed cache data carries its matching normalized mode');
+  assert.strictEqual(commits[0].context.source, 'storage', 'scheduled storage loads mark commit source as storage');
 
   controller.scheduleLoad({ historyDays: {} }, 'selected', 0);
   assert.strictEqual(fakeTimers.timers.size, 1, 'ordinary change schedules a timer');
   await controller.loadProjection('all', { immediate: true, switchRequestId: 0 });
   assert.strictEqual(fakeTimers.timers.size, 0, 'immediate source projection cancels the pending debounce');
+  assert.strictEqual(commits[1].context.source, 'direct', 'direct loadProjection marks commit source as direct');
 
   const scrollAnchor = { scrollTop: 80, anchorUrl: 'first-visible', offsetTop: 18 };
   await controller.loadProjection('selected', { immediate: true, forceRender: true, scrollAnchor, switchRequestId: 0 });
@@ -1069,6 +1154,7 @@ async function testMarkAllReadMutationSeparatesCommitAndReloadFailure() {
 
 (async () => {
   testPopupStatusControllerKeepsErrorsVisible();
+  testFormatRefreshErrorMessage();
   testSettingsPanelControllerFocusAndInertState();
   testSettingsPanelControllerDropsDeferredFocusAfterCloseReopen();
   await testMutationQueue();

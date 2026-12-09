@@ -46,7 +46,7 @@ const popupStatusEl = document.getElementById('popupStatus');
 const popupReliability = window.PopupReliability;
 const { normalizeFeedMode, normalizeHistoryDays, projectHistory } = window.FeedState;
 const { splitWatchKeywords, normalizeWatchRuleList, mergeWatchRuleInput, removeWatchRuleKeyword } = window.WatchRules;
-const { getSafeHttpsUrl, openHttpsUrl, runOpenItemMutation, removeOptimisticReadAliases, createConfigMutationController, createFeedModeSwitchController, createLatestWinsLoadController, createPopupInitializationController, createPopupStorageChangeHandler, createAllFeedContinuationStatusController, createSessionWatchPinTracker, hasActiveWatchRuleMatch, moveWatchRule, captureWatchRuleActionFocus, restoreWatchRuleActionFocus, sortWatchItemsByRulePriority, buildHistoryRenderSignature, captureScrollAnchor, buildScrollPosition, restoreScrollAnchor, applyOptimisticReadState, runMarkAllReadMutation } = popupReliability;
+const { getSafeHttpsUrl, openHttpsUrl, runOpenItemMutation, removeOptimisticReadAliases, createConfigMutationController, createFeedModeSwitchController, createLatestWinsLoadController, createPopupInitializationController, createPopupStorageChangeHandler, createAllFeedContinuationStatusController, createSessionWatchPinTracker, formatRefreshErrorMessage, formatFeedModeErrorMessage, hasActiveWatchRuleMatch, moveWatchRule, captureWatchRuleActionFocus, restoreWatchRuleActionFocus, sortWatchItemsByRulePriority, buildHistoryRenderSignature, captureScrollAnchor, buildScrollPosition, restoreScrollAnchor, applyOptimisticReadState, runMarkAllReadMutation } = popupReliability;
 const sessionWatchPinTracker = createSessionWatchPinTracker();
 // 最近一次渲染是否处于「只看特关」，决定「全部已读」的标记范围与用户所见一致。
 let renderedWatchOnly = false;
@@ -110,10 +110,26 @@ const popupStatusController = popupReliability.createPopupStatusController((mess
   popupStatusEl.textContent = message;
   popupStatusEl.classList.toggle('is-error', kind === 'error');
   popupStatusEl.classList.toggle('is-continuation', kind === 'continuation');
+  if (kind !== 'error' || !message) {
+    buttonResultCleanups.get(popupStatusEl)?.();
+    popupStatusEl.classList.remove('is-error-flash');
+  }
 });
+
+function flashPopupStatusError() {
+  if (!popupStatusEl) return;
+  buttonResultCleanups.get(popupStatusEl)?.();
+  popupStatusEl.classList.remove('is-error-flash');
+  void popupStatusEl.offsetWidth;
+  popupStatusEl.classList.add('is-error-flash');
+  removeClassAfterAnimation(popupStatusEl, 'is-error-flash');
+}
 
 function showPopupStatus(message, options = {}) {
   popupStatusController.show(message, options);
+  if (options.source !== 'continuation' && message) {
+    flashPopupStatusError();
+  }
 }
 
 const allFeedContinuationStatusController = createAllFeedContinuationStatusController({
@@ -222,31 +238,34 @@ function startButtonSpin(button) {
   button.classList.add('is-loading');
   button.setAttribute('aria-busy', 'true');
   const spinner = getRefreshSpinner(button);
-  if (!spinner) return;
+  if (!spinner) return Promise.resolve();
   if (prefersReducedMotion()) {
     spinner.stop();
-  } else if (spinner.isTurning()) {
+    return Promise.resolve();
+  }
+  if (spinner.isTurning()) {
     // Resuming during a landing keeps turning without a pause; the glyph color is unchanged.
     spinner.spin();
-  } else {
-    // The glyph sits on its own layer (will-change: transform). Chrome keeps whatever raster it
-    // last made and only rotates it, so a repaint made while the glyph is turned (for example the
-    // loading color) is reused after it lands and shows up to 1px off until the next repaint.
-    // Paint the loading color at rest first, then start turning.
-    waitForNextPaint().then(() => {
-      if (button.classList.contains('is-loading')) spinner.spin();
-    });
+    return Promise.resolve();
   }
+  // The glyph sits on its own layer (will-change: transform). Chrome keeps whatever raster it
+  // last made and only rotates it, so a repaint made while the glyph is turned (for example the
+  // loading color) is reused after it lands and shows up to 1px off until the next repaint.
+  // Paint the loading color at rest first, then start turning.
+  return waitForNextPaint().then(() => {
+    if (button.classList.contains('is-loading')) spinner.spin();
+  });
 }
 
 function beginButtonLoading(button, owner) {
   let state = buttonLoadingStates.get(button);
   if (!state) {
-    state = { owners: new Set(), startedAt: Date.now(), failed: false };
+    state = { owners: new Set(), startedAt: Date.now(), failed: false, spinReady: null };
     buttonLoadingStates.set(button, state);
-    startButtonSpin(button);
+    state.spinReady = startButtonSpin(button);
   }
   state.owners.add(owner);
+  return state.spinReady || Promise.resolve();
 }
 
 function endButtonLoading(button, owner, ok) {
@@ -331,9 +350,10 @@ function getButtonResultDuration(elapsedMs, minMs = BUTTON_RESULT_MIN_MS) {
 function removeClassAfterAnimation(button, className, onCleanup) {
   buttonResultCleanups.get(button)?.();
   let cleaned = false;
+  let cancel = null;
   const detach = () => {
     button.removeEventListener('animationend', cleanup);
-    if (buttonResultCleanups.get(button) === detach) buttonResultCleanups.delete(button);
+    if (buttonResultCleanups.get(button) === cancel) buttonResultCleanups.delete(button);
   };
   const cleanup = event => {
     if (event?.target && event.target !== button) return;
@@ -344,10 +364,11 @@ function removeClassAfterAnimation(button, className, onCleanup) {
     if (onCleanup) onCleanup();
   };
 
-  buttonResultCleanups.set(button, () => {
+  cancel = () => {
     cleaned = true;
     detach();
-  });
+  };
+  buttonResultCleanups.set(button, cancel);
   button.addEventListener('animationend', cleanup);
   requestAnimationFrame(() => {
     if (!cleaned && getComputedStyle(button).animationName === 'none') cleanup();
@@ -357,6 +378,8 @@ function removeClassAfterAnimation(button, className, onCleanup) {
 function showButtonResult(button, className, elapsedMs) {
   finishButtonLoading(button);
   button.classList.remove(...BUTTON_RESULT_CLASSES);
+  // Restart the result animation cleanly even when the same result class is reapplied in one frame.
+  void button.offsetWidth;
   const minMs = refreshSpinners.get(button) ? REFRESH_RESULT_MIN_MS : BUTTON_RESULT_MIN_MS;
   button.style.setProperty('--control-result-duration', `${getButtonResultDuration(elapsedMs, minMs)}ms`);
   button.classList.add(className);
@@ -1280,7 +1303,7 @@ const historyLoadController = createLatestWinsLoadController({
       skipUnchanged: !context.forceRender,
       scrollAnchor: context.scrollAnchor
     });
-    showPopupStatus('');
+    if (context.source !== 'storage') showPopupStatus('');
     allFeedContinuationStatusController.update(data.allFeedContinuation);
     cacheLoadedPopupData(data);
   },
@@ -1583,7 +1606,7 @@ if (browserSyncEnabledEl) {
       if (response.reconciledAction === 'pull') {
         await refreshPopupConfigFromStorage({ reloadHistory: true, skipUnchangedWatchRules: true });
       }
-      showPopupStatus('');
+      if (context.source !== 'storage') showPopupStatus('');
     } catch (_e) {
       browserSyncEnabledEl.checked = !nextEnabled;
       showPopupStatus('更新同步设置失败，请重试。');
@@ -1619,7 +1642,7 @@ if (exportConfigBtn) {
       link.remove();
       setTimeout(() => URL.revokeObjectURL(url), 1000);
       flashMiniButtonLabel(exportConfigBtn, '成功', '导出', 'success');
-      showPopupStatus('');
+      if (context.source !== 'storage') showPopupStatus('');
     } catch (_e) {
       flashMiniButtonLabel(exportConfigBtn, '失败', '导出', 'fail');
       showPopupStatus('导出配置失败，请重试。');
@@ -1811,21 +1834,23 @@ feedModeSwitchController = createFeedModeSwitchController({
   rollback: async feedMode => {
     feedModeEl.value = feedMode;
   },
-  onSuccess: (failCount, _feedbackStartedAt, feedMode) => {
+  onSuccess: async (failCount, context, feedMode) => {
     feedModeEl.value = feedMode;
+    await context?.spinReady;
     endButtonLoading(pollBtn, 'feedMode', failCount === 0);
   },
-  onFailure: () => {
+  onFailure: async (context, error) => {
+    await context?.spinReady;
     endButtonLoading(pollBtn, 'feedMode', false);
-    showPopupStatus('切换内容源失败，已恢复原选择。');
+    showPopupStatus(formatFeedModeErrorMessage(error) || '切换内容源失败，已恢复原选择。');
   }
 });
 
 feedModeEl.addEventListener('change', async () => {
   const feedbackStartedAt = Date.now();
   const nextFeedMode = normalizeFeedMode(feedModeEl.value);
-  beginButtonLoading(pollBtn, 'feedMode');
-  await feedModeSwitchController.switchFeedMode(nextFeedMode, feedbackStartedAt);
+  const spinReady = beginButtonLoading(pollBtn, 'feedMode');
+  await feedModeSwitchController.switchFeedMode(nextFeedMode, { startedAt: feedbackStartedAt, spinReady });
 });
 themeEl.addEventListener('change', () => { void saveConfigWithStatus({ notifyBackground: false }).catch(() => {}); });
 fontFamilyEl.addEventListener('change', () => { requestAnimationFrame(updateSourceTitles); void saveConfigWithStatus({ notifyBackground: false }).catch(() => {}); });
@@ -1872,23 +1897,66 @@ scrollToBottomBtn.addEventListener('click', () => scrollHistoryTo(historyList.sc
 jumpToUnreadBtn.addEventListener('click', jumpToUnread);
 
 pollBtn.addEventListener('click', async () => {
+  const pollStartedAt = performance.now();
+  logPerf('poll-start', {
+    feedMode: feedModeEl.value,
+    watchOnly: watchOnlyEl.checked === true
+  });
   // Save synchronously in case the popup closes before the request completes.
   writeScrollPosition({ feedMode: feedModeEl.value, historyDays: Number(historyDaysEl.value) });
-  beginButtonLoading(pollBtn, 'refresh');
+  const spinReady = beginButtonLoading(pollBtn, 'refresh');
   pollBtn.disabled = true;
   try {
     const response = await chrome.runtime.sendMessage({ type: 'pollNow' });
-    if (!response || response.ok === false) throw new Error(response?.error || 'manual poll failed');
+    if (!response || response.ok === false) {
+      const responseStatus = Number(response?.status);
+      throw Object.assign(new Error(response?.error || 'manual poll failed'), {
+        status: Number.isFinite(responseStatus) && responseStatus > 0 ? responseStatus : undefined,
+        code: response?.code || '',
+        requestId: response?.requestId || '',
+        backoff: response?.backoff === true,
+        partial: response?.partial === true,
+        nextAllowedPollAt: response?.nextAllowedPollAt || ''
+      });
+    }
     const { failCount = 0 } = await chrome.storage.local.get('failCount');
     await loadHistory();
     // A skipped render may emit no scroll event; persist the current anchor explicitly.
     writeScrollPosition({ feedMode: feedModeEl.value, historyDays: Number(historyDaysEl.value) });
+    await spinReady;
     endButtonLoading(pollBtn, 'refresh', failCount === 0);
+    logPerf('poll-end', {
+      ok: true,
+      durationMs: Number((performance.now() - pollStartedAt).toFixed(1)),
+      failCount,
+      feedMode: feedModeEl.value
+    });
   } catch (e) {
+    await spinReady;
     endButtonLoading(pollBtn, 'refresh', false);
-    showPopupStatus('刷新失败，请重试。');
+    if (e?.partial === true) {
+      await loadHistory(undefined, { immediate: true }).catch(() => {});
+    }
+    showPopupStatus(formatRefreshErrorMessage(e) || '刷新失败，请重试。');
+    const diag = await chrome.storage.local.get(['failCount', 'nextAllowedPollAt', 'pollBackoffScope', 'lastCheck']).catch(() => ({}));
+    logPerf('poll-end', {
+      ok: false,
+      durationMs: Number((performance.now() - pollStartedAt).toFixed(1)),
+      error: String(e?.message || e || 'unknown error').slice(0, 300),
+      status: Number.isFinite(e?.status) ? e.status : undefined,
+      code: e?.code || undefined,
+      requestId: e?.requestId || undefined,
+      backoff: e?.backoff === true || undefined,
+      partial: e?.partial === true || undefined,
+      nextAllowedPollAt: e?.nextAllowedPollAt || diag.nextAllowedPollAt || undefined,
+      backoffScope: diag.pollBackoffScope || undefined,
+      failCount: Number(diag.failCount || 0),
+      lastCheck: diag.lastCheck || undefined,
+      feedMode: feedModeEl.value
+    });
+  } finally {
+    pollBtn.disabled = false;
   }
-  pollBtn.disabled = false;
 });
 
 // Cold starts paint the skeleton; warm starts preview cached content while

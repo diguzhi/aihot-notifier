@@ -972,6 +972,19 @@ assert(
   'popup.js 乐观标记已读时不把热缓存 readIds 截断为 100 条'
 );
 
+console.log('\n[刷新失败与二次点击反馈]');
+assert(/\.popup-status\.is-error-flash\s*{[\s\S]*?animation:\s*popup-status-error-flash/.test(popupHtml), '状态栏定义重复错误高亮动画样式');
+assert(/@keyframes popup-status-error-flash\s*{[\s\S]*?background:\s*var\(--state-fail-soft\)/.test(popupHtml), '状态栏错误高亮仅动画背景色，不触发布局位移');
+assert(/void button\.offsetWidth;/.test(popupJs), 'showButtonResult 重用同类结果 class 前强制重排以重启 CSS 动画');
+assert(/let cancel = null;[\s\S]*?buttonResultCleanups\.get\(button\) === cancel[\s\S]*?cancel = \(\) =>/.test(popupJs), 'removeClassAfterAnimation 清理函数比对正确的弱映射句柄');
+assert(/pollBtn\.addEventListener\('click'[\s\S]*?const spinReady = beginButtonLoading\(pollBtn, 'refresh'\)[\s\S]*?await spinReady;[\s\S]*?await spinReady;[\s\S]*?finally\s*{\s*pollBtn\.disabled = false;/.test(popupJs), '刷新点击等待首帧旋转就绪并在 finally 恢复按钮可用状态');
+assert(/formatRefreshErrorMessage\(e\)/.test(popupJs), '刷新失败使用 formatRefreshErrorMessage 展示冷却或失败提示');
+assert(/logPerf\('poll-start'[\s\S]*?logPerf\('poll-end'[\s\S]*?ok:\s*true[\s\S]*?logPerf\('poll-end'[\s\S]*?ok:\s*false[\s\S]*?error:[\s\S]*?status:[\s\S]*?backoff:/.test(popupJs), '刷新点击记录 poll-start 与 poll-end 诊断打点（含 error/status/backoff）');
+assert(/if\s*\(e\?\.partial === true\)\s*{\s*await loadHistory\(undefined,\s*{\s*immediate:\s*true\s*}\)\.catch\(\(\)\s*=>\s*\{\}\);\s*}\s*showPopupStatus\(formatRefreshErrorMessage\(e\)/.test(popupJs), '部分分页落盘失败时先立即刷新列表渲染再展示状态提示');
+assert(/if\s*\(context\.source !== 'storage'\)\s*showPopupStatus\(''\);/.test(popupJs), '被动 storage 变更重载不清空刷新失败提示');
+assert(/onSuccess:\s*async\s*\(failCount,\s*context,\s*feedMode\)\s*=>[\s\S]*?await context\?\.spinReady;[\s\S]*?onFailure:\s*async\s*\(context,\s*error\)\s*=>[\s\S]*?await context\?\.spinReady;[\s\S]*?formatFeedModeErrorMessage\(error\)/.test(popupJs), '切源成功与失败均等待 spinReady 并展示结构化冷却/失败提示');
+assert(/const responseStatus = Number\(response\?\.status\);\s*[\s\S]*?Number\.isFinite\(responseStatus\) && responseStatus > 0 \? responseStatus : undefined/.test(popupJs), 'popup 只记录正整数 HTTP 状态码，避免空值转成 0');
+
 console.log(`\n${'='.repeat(40)}`);
 console.log(`结果: ${passed} passed, ${failed} failed`);
 if (failed > 0) process.exit(1);

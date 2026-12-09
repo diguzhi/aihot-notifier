@@ -75,6 +75,7 @@ const SOURCE_SWITCH_STORAGE_KEYS = [
   'lastCheck',
   'failCount',
   'nextAllowedPollAt',
+  'pollBackoffScope',
   'lastItemsPollAt'
 ];
 let notificationCounter = 0;
@@ -275,29 +276,53 @@ function getResponseHeader(response, name) {
   return response.headers[name] || response.headers[name.toLowerCase()] || '';
 }
 
-function getRetryAfterMs(response, status, failureCount = 1) {
-  const retryAfter = getResponseHeader(response, 'Retry-After');
+function getBackoffDetails(response, status, failureCount = 1) {
+  const retryAfter = getResponseHeader(response, 'Retry-After').trim();
   if (retryAfter) {
     const seconds = Number(retryAfter);
-    if (Number.isFinite(seconds) && seconds >= 0) return seconds * 1000;
+    if (Number.isFinite(seconds) && seconds >= 0) return { ms: seconds * 1000, enforceManual: true };
     const dateMs = new Date(retryAfter).getTime();
-    if (dateMs > Date.now()) return dateMs - Date.now();
+    if (dateMs > Date.now()) return { ms: dateMs - Date.now(), enforceManual: true };
   }
-  if (status === 429) return RETRY_AFTER_FALLBACK_MS;
+  if (status === 429) return { ms: RETRY_AFTER_FALLBACK_MS, enforceManual: true };
   if (status >= 500 && status < 600) {
     const exponent = Math.min(4, Math.max(0, Number(failureCount) - 1 || 0));
-    return Math.min(MAX_FAILURE_BACKOFF_MS, TEMPORARY_FAILURE_BACKOFF_MS * (2 ** exponent));
+    return {
+      ms: Math.min(MAX_FAILURE_BACKOFF_MS, TEMPORARY_FAILURE_BACKOFF_MS * (2 ** exponent)),
+      enforceManual: false
+    };
   }
-  return 0;
+  return { ms: 0, enforceManual: false };
+}
+
+function getRetryAfterMs(response, status, failureCount = 1) {
+  return getBackoffDetails(response, status, failureCount).ms;
 }
 
 async function recordApiFailure(responseOrStatus) {
   const status = typeof responseOrStatus === 'number' ? responseOrStatus : responseOrStatus?.status;
   const failureCount = await incrementFailCount();
-  const backoffMs = getRetryAfterMs(responseOrStatus, status, failureCount);
-  if (backoffMs > 0) {
-    await chrome.storage.local.set({ nextAllowedPollAt: new Date(Date.now() + backoffMs).toISOString() });
+  const { ms, enforceManual } = getBackoffDetails(responseOrStatus, status, failureCount);
+  if (ms <= 0) return { nextAllowedPollAt: '', enforceManual: false };
+
+  const { nextAllowedPollAt: existingUntil = '', pollBackoffScope: existingScope = '' } =
+    await chrome.storage.local.get(['nextAllowedPollAt', 'pollBackoffScope']);
+  const now = Date.now();
+  const existingMs = new Date(existingUntil || 0).getTime();
+  const hasActiveBackoff = Number.isFinite(existingMs) && existingMs > now;
+  const hasActiveAllLock = existingScope === 'all' && hasActiveBackoff;
+
+  if (hasActiveAllLock && !enforceManual) {
+    return { nextAllowedPollAt: existingUntil, enforceManual: false };
   }
+
+  const finalMs = hasActiveBackoff ? Math.max(existingMs, now + ms) : now + ms;
+  const nextAllowedPollAt = new Date(finalMs).toISOString();
+  await chrome.storage.local.set({
+    nextAllowedPollAt,
+    pollBackoffScope: enforceManual ? 'all' : 'auto'
+  });
+  return { nextAllowedPollAt, enforceManual };
 }
 
 function getItemOpenUrl(item) {
@@ -531,7 +556,15 @@ async function fetchItems({ mode, cutoff = -Infinity, maxPages = getMaxPages(mod
 
     const { apiFingerprintEtags = {} } = page === 0 ? await chrome.storage.local.get('apiFingerprintEtags') : { apiFingerprintEtags: {} };
     const requestOptions = page === 0 && !bypassEtag && apiFingerprintEtags[url] ? { headers: { 'If-None-Match': apiFingerprintEtags[url] } } : undefined;
-    const pageResult = await fetchItemsPageWithOptions(url, requestOptions);
+    let pageResult;
+    try {
+      pageResult = await fetchItemsPageWithOptions(url, requestOptions);
+    } catch (error) {
+      if (page > 0 && allItems.length > 0 && error && typeof error === 'object') {
+        error.partialItems = allItems;
+      }
+      throw error;
+    }
     if (pageResult.notModified) {
       allItems.notModified = true;
       etag = pageResult.etag || apiFingerprintEtags[url] || '';
@@ -923,8 +956,9 @@ async function saveWatchRules(rules) {
 }
 
 async function assertNotInBackoff() {
-  const { nextAllowedPollAt = '' } = await chrome.storage.local.get('nextAllowedPollAt');
-  if (nextAllowedPollAt && new Date(nextAllowedPollAt).getTime() > Date.now()) {
+  const { nextAllowedPollAt = '', pollBackoffScope = '' } = await chrome.storage.local.get(['nextAllowedPollAt', 'pollBackoffScope']);
+  if (!nextAllowedPollAt || pollBackoffScope !== 'all') return;
+  if (new Date(nextAllowedPollAt).getTime() > Date.now()) {
     throw Object.assign(new Error(`polling paused until ${nextAllowedPollAt}`), { backoff: true, nextAllowedPollAt });
   }
 }
@@ -937,7 +971,8 @@ async function commitSuccessfulItemsPoll(data = {}) {
     lastCheck: now,
     lastItemsPollAt: now,
     failCount: 0,
-    nextAllowedPollAt: ''
+    nextAllowedPollAt: '',
+    pollBackoffScope: ''
   });
 }
 
@@ -1328,7 +1363,7 @@ async function pollForUpdatesInternal(watchCycle) {
     console.log(`[AI HOT] polling since=${sinceTime}`);
     if (!fingerprintProbe.changed && !safetyPollDue) {
       await saveFingerprintProbe(fingerprintProbe);
-      await chrome.storage.local.set({ lastCheck: now, failCount: 0, nextAllowedPollAt: '' });
+      await chrome.storage.local.set({ lastCheck: now, failCount: 0, nextAllowedPollAt: '', pollBackoffScope: '' });
       await runPostCommitSideEffect('poll skip badge update', updateBadge);
       console.log('[AI HOT] fingerprint unchanged, skip items');
       return;
@@ -1337,7 +1372,7 @@ async function pollForUpdatesInternal(watchCycle) {
     const cutoff = Date.now() - MAX_HISTORY_DAYS * 24 * 60 * 60 * 1000;
     const allItems = await fetchItems({ mode: config.feedMode, sinceTime, cutoff, bypassEtag: safetyPollDue });
     if (allItems.notModified) {
-      await chrome.storage.local.set({ lastCheck: now, failCount: 0, nextAllowedPollAt: '' });
+      await chrome.storage.local.set({ lastCheck: now, failCount: 0, nextAllowedPollAt: '', pollBackoffScope: '' });
       await runPostCommitSideEffect('poll 304 badge update', updateBadge);
       return { notModified: true };
     }
@@ -1360,7 +1395,7 @@ async function pollForUpdatesInternal(watchCycle) {
       await saveFingerprintProbe(fingerprintProbe);
       await commitSuccessfulItemsPoll({ now });
     } else {
-      await chrome.storage.local.set({ lastCheck: now, failCount: 0, nextAllowedPollAt: '' });
+      await chrome.storage.local.set({ lastCheck: now, failCount: 0, nextAllowedPollAt: '', pollBackoffScope: '' });
       if (continuation) {
         await runPostCommitSideEffect('automatic all continuation alarm scheduling', () => chrome.alarms.create(ALL_CONTINUATION_ALARM_NAME, { when: Date.now() + RETRY_AFTER_FALLBACK_MS }));
       }
@@ -1368,6 +1403,13 @@ async function pollForUpdatesInternal(watchCycle) {
     return { watchNotificationsSent: persisted.watchNotificationsSent, truncated: Boolean(allItems.truncated) };
   } catch (e) {
     console.error(`[AI HOT] fetch error:`, e);
+    if (Array.isArray(e?.partialItems) && e.partialItems.length > 0) {
+      await runPostCommitSideEffect('partial poll persistence', () => persistFetchedItems(e.partialItems, {
+        notify: true,
+        watchCycle,
+        notificationCycle
+      }));
+    }
     await recordApiFailure(e.response || e.status || 0);
     return { error: e };
   }
@@ -1545,7 +1587,7 @@ async function manualPollInternal() {
 
     if (!fingerprintProbe.changed) {
       await saveFingerprintProbe(fingerprintProbe);
-      await chrome.storage.local.set({ lastCheck: now, failCount: 0, nextAllowedPollAt: '' });
+      await chrome.storage.local.set({ lastCheck: now, failCount: 0, nextAllowedPollAt: '', pollBackoffScope: '' });
       await runPostCommitSideEffect('manual poll skip badge update', updateBadge);
       console.log('[AI HOT] manual fingerprint unchanged, skip items');
       return;
@@ -1557,7 +1599,7 @@ async function manualPollInternal() {
     const cutoff = Date.now() - Math.max(normalizeHistoryDays(historyDays), MAX_HISTORY_DAYS) * 24 * 60 * 60 * 1000;
     const allItems = await fetchItems({ mode, sinceTime, cutoff, maxPages: MANUAL_MAX_PAGES, bypassEtag: safetyPollDue });
     if (allItems.notModified) {
-      await chrome.storage.local.set({ lastCheck: now, failCount: 0, nextAllowedPollAt: '' });
+      await chrome.storage.local.set({ lastCheck: now, failCount: 0, nextAllowedPollAt: '', pollBackoffScope: '' });
       await runPostCommitSideEffect('manual 304 badge update', updateBadge);
       return;
     }
@@ -1579,7 +1621,7 @@ async function manualPollInternal() {
       lastItems: persisted.inserted.slice(0, 5)
     });
     if (allItems.truncated) {
-      await chrome.storage.local.set({ lastCheck: new Date().toISOString(), failCount: 0, nextAllowedPollAt: '' });
+      await chrome.storage.local.set({ lastCheck: new Date().toISOString(), failCount: 0, nextAllowedPollAt: '', pollBackoffScope: '' });
     } else {
       await saveFingerprintProbe(fingerprintProbe);
       await commitSuccessfulItemsPoll();
@@ -1589,7 +1631,34 @@ async function manualPollInternal() {
   } catch (e) {
     if (e.backoff) throw e;
     console.error(`[AI HOT] manual poll error:`, e);
-    await recordApiFailure(e.response || e.status || 0);
+    let partialSaved = false;
+    if (Array.isArray(e?.partialItems) && e.partialItems.length > 0) {
+      try {
+        const discoveredAt = new Date().toISOString();
+        const persisted = upsertCanonicalItems({ history, readIds, watchRules, watchNotifyState }, e.partialItems, {
+          mode,
+          discoveredAt,
+          matchedAt: discoveredAt,
+          historyDays,
+          retainUnmatchedWatchState: mode === 'all' && allFeedContinuation.active === true
+        });
+        await persistCanonicalState({
+          history: persisted.history,
+          readIds: persisted.readIds,
+          watchNotifyState: persisted.watchNotifyState,
+          lastItems: persisted.inserted.slice(0, 5)
+        });
+        await runPostCommitSideEffect('partial manual poll badge update', updateBadge);
+        partialSaved = true;
+      } catch (partialError) {
+        console.warn('[AI HOT] partial manual poll persistence failed:', partialError);
+      }
+    }
+    const backoff = await recordApiFailure(e.response || e.status || 0);
+    if (backoff.enforceManual && backoff.nextAllowedPollAt) {
+      e.nextAllowedPollAt = backoff.nextAllowedPollAt;
+    }
+    if (partialSaved) e.partial = true;
     throw e;
   }
 }
@@ -1796,6 +1865,7 @@ async function continueAllFeedInternal({ generation, continuationId, cursor, ret
               lastCheck: new Date().toISOString(),
               failCount: 0,
               nextAllowedPollAt: '',
+              pollBackoffScope: '',
               ...(!response.hasMore ? { lastItemsPollAt: new Date().toISOString() } : {})
             } : {})
           }
@@ -1830,7 +1900,6 @@ async function continueAllFeedInternal({ generation, continuationId, cursor, ret
     }
     console.error('[AI HOT] all feed continuation error:', e);
     await commitAllContinuationMutation(generation, continuationId, expected, async continuation => {
-      await incrementFailCount();
       const watchNotifyState = await getPrunedStoredWatchNotifyState();
       await chrome.storage.local.set({ allFeedContinuation: getSettledAllContinuationStatus(continuation, { active: false, retryAt: '' }), watchNotifyState });
       await chrome.alarms.clear(ALL_CONTINUATION_ALARM_NAME);
@@ -1883,6 +1952,7 @@ function getSourceSwitchRollbackState(data) {
     lastCheck: data.lastCheck || '',
     failCount: Number(data.failCount || 0),
     nextAllowedPollAt: data.nextAllowedPollAt || '',
+    pollBackoffScope: data.pollBackoffScope || '',
     lastItemsPollAt: data.lastItemsPollAt || ''
   };
 }
@@ -1966,6 +2036,7 @@ async function resetAndPollInternal(feedMode, generation, capabilities = {}) {
         lastCheck: new Date().toISOString(),
         failCount: 0,
         nextAllowedPollAt: '',
+        pollBackoffScope: '',
         ...(!allItems.notModified && !allItems.truncated ? { lastItemsPollAt: new Date().toISOString() } : {})
       });
       if (generation !== sourceSwitchGeneration) {
@@ -2001,7 +2072,10 @@ async function resetAndPollInternal(feedMode, generation, capabilities = {}) {
     if (generation !== sourceSwitchGeneration) return { stale: true };
     if (e.backoff) throw e;
     console.error(`[AI HOT] resetAndPoll error:`, e);
-    await runStateMutation(() => recordApiFailure(e.response || e.status || 0));
+    const backoff = await runStateMutation(() => recordApiFailure(e.response || e.status || 0));
+    if (backoff.enforceManual && backoff.nextAllowedPollAt) {
+      e.nextAllowedPollAt = backoff.nextAllowedPollAt;
+    }
     throw e;
   }
 }
@@ -2373,6 +2447,20 @@ void runMigratedStateMutation(recoverAllFeedContinuationStatus)
   .then(() => runPostCommitSideEffect('sw wake pending config sync flush', flushPendingConfigSync))
   .catch(e => console.warn('[AI HOT] failed to initialize canonical history:', e));
 
+function buildPollErrorResponse(error) {
+  const status = Number(error?.status);
+  return {
+    ok: false,
+    error: String(error?.message || error || 'unknown error'),
+    ...(Number.isFinite(status) && status > 0 ? { status } : {}),
+    ...(error?.code ? { code: String(error.code) } : {}),
+    ...(error?.requestId ? { requestId: String(error.requestId) } : {}),
+    ...(error?.backoff ? { backoff: true } : {}),
+    ...(error?.partial ? { partial: true } : {}),
+    ...(error?.nextAllowedPollAt ? { nextAllowedPollAt: error.nextAllowedPollAt } : {})
+  };
+}
+
 chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
   if (msg.type === 'openItem') {
     openItem(msg.url, msg.ids || msg.urls || msg.id)
@@ -2389,13 +2477,13 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
   if (msg.type === 'pollNow') {
     manualPoll()
       .then(() => sendResponse({ ok: true }))
-      .catch((e) => sendResponse({ ok: false, error: e.message }));
+      .catch((e) => sendResponse(buildPollErrorResponse(e)));
     return true;
   }
   if (msg.type === 'feedModeChanged') {
     resetAndPoll(msg.feedMode)
       .then(result => sendResponse(result?.stale ? { ok: false, stale: true } : { ok: true }))
-      .catch((e) => sendResponse({ ok: false, error: e.message }));
+      .catch((e) => sendResponse(buildPollErrorResponse(e)));
     return true;
   }
   if (msg.type === 'markWatchViewed') {

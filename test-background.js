@@ -2606,9 +2606,11 @@ async function runTests() {
     assert(storageData.lastItemsPollAt !== expiredPoll, `${entryPoint} 完整补拉成功后才推进补拉时间`);
     storageData.lastItemsPollAt = expiredPoll;
     failSecondPage = true;
-    const beforeFailureHistory = storageData.history;
-    await refresh();
-    assert(storageData.lastItemsPollAt === expiredPoll && storageData.history === beforeFailureHistory && storageData.failCount === 1, `${entryPoint} 后页失败保留补拉水位和历史，进入退避`);
+    const partialResult = await refresh();
+    assert(storageData.lastItemsPollAt === expiredPoll && storageData.history.some(item => item.id === 'safety-tail') && storageData.history.some(item => item.id === 'safety-head') && storageData.failCount === 1, `${entryPoint} 后页失败保留补拉水位与既有历史并落盘已获首页，同时递增失败计数`);
+    if (entryPoint === 'manual') {
+      assert(partialResult?.ok === false && partialResult?.partial === true, 'manual 后页失败返回 ok:false 与 partial:true');
+    }
   }
 
   console.log('\n[切源 304 不推迟安全补拉]');
@@ -2965,6 +2967,7 @@ async function runTests() {
   assert(problemError?.status === 400 && problemError?.code === 'invalid_cursor' && problemError?.requestId === 'req-problem' && problemError?.detail === 'Cursor anchor left the window', 'HTTP 错误保留 Problem code、detail 与 requestId');
   const problemReply = await sendMessage({ type: 'pollNow' });
   assert(problemReply.ok === false && problemReply.error.includes('invalid_cursor') && problemReply.error.includes('req-problem'), '调用方错误消息带稳定错误码和 requestId');
+  assert(problemReply.status === 400 && problemReply.code === 'invalid_cursor' && problemReply.requestId === 'req-problem', 'pollNow 错误回包透传结构化 status、code 与 requestId');
 
   for (const [priorFailures, expectedMinutes] of [[0, 5], [1, 10], [2, 20], [3, 40], [12, 60]]) {
     resetState({ failCount: priorFailures });
@@ -3164,6 +3167,252 @@ async function runTests() {
     : { ok: true, status: 200, headers: new Headers({ ETag: 'W/"seven-day-cache"' }), json: async () => v1Page([v1Item({ id: 'backfilled-day-six', publishedAt: sixDayBackfill })]) };
   await sendMessage({ type: 'pollNow' });
   assert(storageData.history.some(item => item.id === 'backfilled-day-six'), '升级后首次刷新补回原先被五天规则删除的第六天内容');
+
+  console.log('\n[退避分级与结构化错误透传]');
+  resetState();
+  fetchImpl = async () => new Response('<html>Unavailable</html>', { status: 503 });
+  const manual5xxFirst = await sendMessage({ type: 'pollNow' });
+  assert(manual5xxFirst.ok === false && !manual5xxFirst.backoff && !manual5xxFirst.nextAllowedPollAt && storageData.pollBackoffScope === 'auto' && Boolean(storageData.nextAllowedPollAt), '无 Retry-After 的 5xx 写入 auto 作用域退避且不向手动刷新透传冷却锁');
+  let autoPollFetchedOn5xx = false;
+  fetchImpl = async () => {
+    autoPollFetchedOn5xx = true;
+    return { ok: true, json: async () => v1Page([]) };
+  };
+  await onAlarmHandler({ name: 'aihot-poll' });
+  assert(!autoPollFetchedOn5xx, '后台自动轮询仍遵守 5xx auto 退避窗口');
+  let manual5xxRetryFetched = false;
+  fetchImpl = async () => {
+    manual5xxRetryFetched = true;
+    return { ok: true, json: async () => v1Page([v1Item({ id: 'manual-5xx-recovery' })]) };
+  };
+  const manual5xxRetry = await sendMessage({ type: 'pollNow' });
+  assert(manual5xxRetryFetched && manual5xxRetry.ok === true && storageData.nextAllowedPollAt === '' && storageData.pollBackoffScope === '', '手动刷新可跳过 5xx auto 退避并清空退避状态');
+
+  resetState();
+  fetchImpl = async () => new Response('{}', { status: 429, headers: { 'Retry-After': '45' } });
+  const manual429First = await sendMessage({ type: 'pollNow' });
+  assert(manual429First.ok === false && !manual429First.backoff && Boolean(manual429First.nextAllowedPollAt) && storageData.pollBackoffScope === 'all', '429 写入 all 作用域退避并透传 nextAllowedPollAt');
+  let manual429SecondFetched = false;
+  fetchImpl = async () => {
+    manual429SecondFetched = true;
+    return { ok: true, json: async () => v1Page([]) };
+  };
+  const manual429Second = await sendMessage({ type: 'pollNow' });
+  assert(!manual429SecondFetched && manual429Second.ok === false && manual429Second.backoff === true && manual429Second.nextAllowedPollAt === storageData.nextAllowedPollAt, '429 冷却期内二次手动刷新直接返回结构化 backoff 错误且不再请求');
+
+  const legacyBackoffAt = new Date(Date.now() + 90_000).toISOString();
+  resetState({ nextAllowedPollAt: legacyBackoffAt, failCount: 4 });
+  let legacyAutoFetched = false;
+  fetchImpl = async () => {
+    legacyAutoFetched = true;
+    return { ok: true, json: async () => v1Page([]) };
+  };
+  await onAlarmHandler({ name: 'aihot-poll' });
+  assert(!legacyAutoFetched, '兼容旧数据无 pollBackoffScope 时自动轮询仍遵守退避锁');
+  let legacyManualFetched = false;
+  fetchImpl = async () => {
+    legacyManualFetched = true;
+    return { ok: true, json: async () => v1Page([v1Item({ id: 'legacy-unblocked' })]) };
+  };
+  const legacyBackoffReply = await sendMessage({ type: 'pollNow' });
+  assert(legacyManualFetched && legacyBackoffReply.ok === true && storageData.nextAllowedPollAt === '' && storageData.pollBackoffScope === '' && storageData.failCount === 0, '旧数据无 pollBackoffScope 时允许手动刷新破冰并清空退避状态');
+
+  console.log('\n[多页部分落盘与续拉错误隔离]');
+  resetState();
+  fetchImpl = async (url) => {
+    if (new URL(url).searchParams.has('cursor')) {
+      return new Response('{}', { status: 503 });
+    }
+    return {
+      ok: true,
+      status: 200,
+      headers: new Headers({ ETag: 'W/"partial-head"' }),
+      json: async () => v1Page([v1Item({ id: 'partial-head-item', title: '首页最新内容' })], { hasMore: true, nextCursor: 'partial-page-2' })
+    };
+  };
+  const partialManualReply = await sendMessage({ type: 'pollNow' });
+  assert(
+    partialManualReply.ok === false &&
+    partialManualReply.partial === true &&
+    partialManualReply.status === 503 &&
+    storageData.history.some(item => item.id === 'partial-head-item') &&
+    !storageData.lastItemsPollAt &&
+    Object.keys(storageData.apiFingerprintEtags || {}).length === 0,
+    '空历史下第2页503时首页先落盘且不提交 ETag 与补拉水位'
+  );
+  fetchImpl = async (url) => {
+    const cursor = new URL(url).searchParams.get('cursor');
+    if (cursor === 'partial-page-2') {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => v1Page([v1Item({ id: 'partial-tail-item', title: '第二页内容' })])
+      };
+    }
+    return {
+      ok: true,
+      status: 200,
+      headers: new Headers({ ETag: 'W/"partial-head"' }),
+      json: async () => v1Page([v1Item({ id: 'partial-head-item', title: '首页最新内容' })], { hasMore: true, nextCursor: 'partial-page-2' })
+    };
+  };
+  const recoveredPartialReply = await sendMessage({ type: 'pollNow' });
+  assert(
+    recoveredPartialReply.ok === true &&
+    storageData.history.some(item => item.id === 'partial-head-item') &&
+    storageData.history.some(item => item.id === 'partial-tail-item') &&
+    Boolean(storageData.lastItemsPollAt) &&
+    storageData.failCount === 0,
+    '部分落盘后二次手动刷新立即重试并补齐后续分页'
+  );
+
+  resetState();
+  fetchImpl = async (url) => {
+    const cursor = new URL(url).searchParams.get('cursor');
+    if (cursor === 'cont-fail-cursor') {
+      return new Response('{}', { status: 500 });
+    }
+    return {
+      ok: true,
+      status: 200,
+      json: async () => v1Page([v1Item({ id: 'cont-first-item' })], { hasMore: true, nextCursor: 'cont-fail-cursor' })
+    };
+  };
+  const contSwitchReply = await sendMessage({ type: 'feedModeChanged', feedMode: 'all' });
+  await waitFor(() => storageData.allFeedContinuation?.active === false);
+  assert(contSwitchReply.ok === true && storageData.failCount === 0, 'all 后台可选续拉失败不污染全局 failCount');
+
+  console.log('\n[退避并发保护、空白头与多入口回归]');
+  resetState({ feedMode: 'all' });
+  let releaseInFlightSwitch;
+  let switchFetchCount = 0;
+  fetchImpl = async (url) => {
+    const mode = new URL(url).searchParams.get('mode');
+    if (mode === 'selected') {
+      switchFetchCount++;
+      return new Promise(resolve => {
+        releaseInFlightSwitch = () => resolve(new Response('<html>503</html>', { status: 503 }));
+      });
+    }
+    return new Response('{}', { status: 429, headers: { 'Retry-After': '120' } });
+  };
+  const inFlightSwitch = sendMessage({ type: 'feedModeChanged', feedMode: 'selected' });
+  await waitFor(() => switchFetchCount === 1);
+  const manual429Lock = await sendMessage({ type: 'pollNow' });
+  const activeAllUntilMs = new Date(storageData.nextAllowedPollAt).getTime();
+  assert(manual429Lock.ok === false && storageData.pollBackoffScope === 'all' && activeAllUntilMs > Date.now() + 100_000, '先落地的 429 建立 all 冷却锁');
+  releaseInFlightSwitch();
+  const late503Switch = await inFlightSwitch;
+  assert(
+    late503Switch.ok === false &&
+    storageData.pollBackoffScope === 'all' &&
+    new Date(storageData.nextAllowedPollAt).getTime() >= activeAllUntilMs,
+    '在途 503 失败不得把已生效的 429 all 锁降级为 auto'
+  );
+
+  resetState({ feedMode: 'all' });
+  let releaseShort429Switch;
+  let short429Count = 0;
+  fetchImpl = async (url) => {
+    const mode = new URL(url).searchParams.get('mode');
+    if (mode === 'selected') {
+      short429Count++;
+      return new Promise(resolve => {
+        releaseShort429Switch = () => resolve(new Response('{}', { status: 429, headers: { 'Retry-After': '30' } }));
+      });
+    }
+    return new Response('{}', { status: 429, headers: { 'Retry-After': '120' } });
+  };
+  const inFlightShort429 = sendMessage({ type: 'feedModeChanged', feedMode: 'selected' });
+  await waitFor(() => short429Count === 1);
+  await sendMessage({ type: 'pollNow' });
+  const longAllUntilMs = new Date(storageData.nextAllowedPollAt).getTime();
+  releaseShort429Switch();
+  await inFlightShort429;
+  assert(
+    storageData.pollBackoffScope === 'all' &&
+    new Date(storageData.nextAllowedPollAt).getTime() >= longAllUntilMs,
+    '较短的在途 Retry-After 不得缩短已生效的更长 all 冷却时间'
+  );
+
+  resetState();
+  fetchImpl = async () => new Response('{}', { status: 503, headers: { 'Retry-After': '40' } });
+  const retry503Reply = await sendMessage({ type: 'pollNow' });
+  assert(retry503Reply.ok === false && Boolean(retry503Reply.nextAllowedPollAt) && storageData.pollBackoffScope === 'all', '503 带 Retry-After 写入 all 作用域退避并透传 nextAllowedPollAt');
+  let blocked503RetryFetched = false;
+  fetchImpl = async () => {
+    blocked503RetryFetched = true;
+    return { ok: true, json: async () => v1Page([]) };
+  };
+  const blocked503Retry = await sendMessage({ type: 'pollNow' });
+  assert(!blocked503RetryFetched && blocked503Retry.ok === false && blocked503Retry.backoff === true && blocked503Retry.nextAllowedPollAt === storageData.nextAllowedPollAt, '503 带 Retry-After 冷却期内拦截手动刷新并返回结构化 backoff');
+
+  for (const [label, headerValue] of [['无 Retry-After', ''], ['纯空白 Retry-After', '   ']]) {
+    resetState();
+    const before429 = Date.now();
+    fetchImpl = async () => new Response('{}', { status: 429, headers: headerValue ? { 'Retry-After': headerValue } : {} });
+    const reply429 = await sendMessage({ type: 'pollNow' });
+    assert(
+      reply429.ok === false &&
+      storageData.pollBackoffScope === 'all' &&
+      new Date(storageData.nextAllowedPollAt).getTime() >= before429 + 44_000,
+      `429 ${label} 回退默认冷却时长并写入 all 作用域`
+    );
+  }
+
+  resetState({ feedMode: 'all', nextAllowedPollAt: new Date(Date.now() + 120_000).toISOString(), pollBackoffScope: 'auto' });
+  fetchImpl = async () => ({ ok: true, json: async () => v1Page([v1Item({ id: 'switch-5xx-recovered', selected: true })]) });
+  const switchBreakout = await sendMessage({ type: 'feedModeChanged', feedMode: 'selected' });
+  assert(switchBreakout.ok === true && storageData.feedMode === 'selected' && storageData.pollBackoffScope === '' && storageData.nextAllowedPollAt === '', 'feedModeChanged 在 auto 5xx 退避期允许破冰并清空退避状态');
+
+  const lockedSwitchUntil = new Date(Date.now() + 90_000).toISOString();
+  resetState({ feedMode: 'all', nextAllowedPollAt: lockedSwitchUntil, pollBackoffScope: 'all' });
+  let lockedSwitchFetched = false;
+  fetchImpl = async () => {
+    lockedSwitchFetched = true;
+    return { ok: true, json: async () => v1Page([]) };
+  };
+  const lockedSwitchReply = await sendMessage({ type: 'feedModeChanged', feedMode: 'selected' });
+  assert(!lockedSwitchFetched && lockedSwitchReply.ok === false && lockedSwitchReply.backoff === true && lockedSwitchReply.nextAllowedPollAt === lockedSwitchUntil, 'feedModeChanged 在 all 冷却期返回结构化 backoff 与 nextAllowedPollAt');
+
+  resetState({ feedMode: 'all' });
+  fetchImpl = async (url) => {
+    if (new URL(url).searchParams.has('cursor')) return new Response('{}', { status: 503 });
+    return {
+      ok: true,
+      status: 200,
+      json: async () => v1Page([v1Item({ id: 'atomic-switch-head', selected: true })], { hasMore: true, nextCursor: 'atomic-page-2' })
+    };
+  };
+  const atomicSwitchFail = await sendMessage({ type: 'feedModeChanged', feedMode: 'selected' });
+  assert(
+    atomicSwitchFail.ok === false &&
+    !atomicSwitchFail.partial &&
+    storageData.feedMode === 'all' &&
+    storageData.history.length === 0,
+    'selected 切源第2页失败保持原子性：不切模式、不部分落盘、不返回 partial'
+  );
+
+  resetState({ feedMode: 'selected' });
+  fetchImpl = async (url) => {
+    if (new URL(url).searchParams.has('cursor')) return new Response('{}', { status: 503 });
+    return {
+      ok: true,
+      status: 200,
+      headers: new Headers({ ETag: 'W/"alarm-partial-head"' }),
+      json: async () => v1Page([v1Item({ id: 'alarm-partial-new-item', title: '自动轮询首页新内容', selected: true })], { hasMore: true, nextCursor: 'alarm-partial-page-2' })
+    };
+  };
+  await onAlarmHandler({ name: 'aihot-poll' });
+  assert(
+    storageData.history.some(item => item.id === 'alarm-partial-new-item') &&
+    notificationCreateIds.length === 1 &&
+    Object.keys(storageData.apiFingerprintEtags || {}).length === 0 &&
+    !storageData.lastItemsPollAt &&
+    storageData.failCount === 1 &&
+    storageData.pollBackoffScope === 'auto',
+    'alarm 空历史第2页503时首页新条目落盘并通知，且不提交 ETag 与补拉水位'
+  );
 
   console.log(`\n${'='.repeat(40)}`);
   console.log(`结果: ${passed} passed, ${failed} failed`);

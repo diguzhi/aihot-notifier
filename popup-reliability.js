@@ -439,7 +439,16 @@
       try {
         const response = await deps.sendChange(mode);
         if (requestId !== switchRequestId) return;
-        if (!response || response.ok === false) throw new Error(response?.error || 'feed mode update failed');
+        if (!response || response.ok === false) {
+          const status = Number(response?.status);
+          throw Object.assign(new Error(response?.error || 'feed mode update failed'), {
+            status: Number.isFinite(status) && status > 0 ? status : undefined,
+            code: response?.code || '',
+            requestId: response?.requestId || '',
+            backoff: response?.backoff === true,
+            nextAllowedPollAt: response?.nextAllowedPollAt || ''
+          });
+        }
         committedMode = mode;
         pendingMode = null;
         await optimisticLoad.catch(() => {});
@@ -449,8 +458,8 @@
         const failCount = await deps.getFailCount();
         if (requestId !== switchRequestId) return;
         deps.clearScrollPosition();
-        deps.onSuccess(failCount, context, mode);
-      } catch (_e) {
+        await deps.onSuccess(failCount, context, mode);
+      } catch (error) {
         if (requestId === switchRequestId) {
           let authoritativeMode = committedMode;
           try {
@@ -463,7 +472,7 @@
           await deps.loadProjection(authoritativeMode, { immediate: true, switchRequestId: requestId }).catch(() => {});
           if (requestId !== switchRequestId) return;
           await deps.rollback(authoritativeMode);
-          deps.onFailure(context);
+          await deps.onFailure(context, error);
         }
       } finally {
         if (requestId === switchRequestId) deps.setDisabled(false);
@@ -563,6 +572,7 @@
         immediate: options.immediate === true,
         loadVersion: version,
         scrollAnchor,
+        source: options.source || 'direct',
         switchRequestId: requestId
       });
       if (pendingRenderIntent === renderIntent) pendingRenderIntent = null;
@@ -575,7 +585,7 @@
       loadVersion++;
       timerId = setTimer(() => {
         timerId = null;
-        loadProjection(mode, { switchRequestId: requestId }).catch(error => {
+        loadProjection(mode, { switchRequestId: requestId, source: 'storage' }).catch(error => {
           if (deps.onError) deps.onError(error);
         });
       }, debounceMs);
@@ -688,9 +698,44 @@
     return { update };
   }
 
+  function formatBackoffWait(nextAllowedPollAt, nowMs = Date.now()) {
+    const targetMs = new Date(nextAllowedPollAt || '').getTime();
+    if (!Number.isFinite(targetMs) || targetMs <= nowMs) return '';
+    const remainingSec = Math.max(1, Math.ceil((targetMs - nowMs) / 1000));
+    if (remainingSec < 60) return `${remainingSec} 秒`;
+    return `${Math.ceil(remainingSec / 60)} 分钟`;
+  }
+
+  function formatRefreshErrorMessage(error, nowMs = Date.now()) {
+    const waitLabel = formatBackoffWait(error?.nextAllowedPollAt, nowMs);
+    if (error?.backoff === true) {
+      return waitLabel ? `刷新冷却中，请 ${waitLabel}后再试。` : '刷新冷却中，请稍后再试。';
+    }
+    if (error?.partial === true) {
+      return waitLabel ? `已更新最新内容，其余分页请 ${waitLabel}后再试。` : '已更新最新内容，部分历史加载失败。';
+    }
+    if (waitLabel) {
+      return `刷新失败，请 ${waitLabel}后再试。`;
+    }
+    return '刷新失败，请重试。';
+  }
+
+  function formatFeedModeErrorMessage(error, nowMs = Date.now()) {
+    const waitLabel = formatBackoffWait(error?.nextAllowedPollAt, nowMs);
+    if (error?.backoff === true) {
+      return waitLabel ? `刷新冷却中，请 ${waitLabel}后再试，已恢复原选择。` : '刷新冷却中，请稍后再试，已恢复原选择。';
+    }
+    if (waitLabel) {
+      return `切换内容源失败，请 ${waitLabel}后再试，已恢复原选择。`;
+    }
+    return '切换内容源失败，已恢复原选择。';
+  }
+
   return {
     createMutationQueue,
     createPopupStatusController,
+    formatRefreshErrorMessage,
+    formatFeedModeErrorMessage,
     createSettingsPanelController,
     createFeedModeSwitchController,
     createLatestWinsLoadController,

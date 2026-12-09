@@ -1396,6 +1396,15 @@
       color: var(--state-fail);
     }
 
+    .popup-status.is-error-flash {
+      animation: popup-status-error-flash 420ms ease-out;
+    }
+
+    @keyframes popup-status-error-flash {
+      0% { background: var(--state-fail-soft); }
+      100% { background: var(--bg-sub); }
+    }
+
     .popup-status.is-continuation {
       color: var(--accent);
     }
