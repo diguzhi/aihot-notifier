@@ -442,7 +442,7 @@ test('quota trimming while saving watch progress prevents later notices for remo
   const f = fixture({ state: { watchRules: [rule] },
     items: ['oldest', 'older', 'newer', 'newest'].map((id, index) => apiItem(id, { publishedAt: ago(4 - index) })),
     setHook: async values => {
-      if (!quotaInjected && values.history?.length === 4 && values.watchNotifyState?.newest?.notifyCount === 1) {
+      if (!quotaInjected && values.watchNotifyState?.newest?.notifyCount === 1) {
         quotaInjected = true;
         throw new Error('QUOTA_BYTES: watch progress exceeded capacity');
       }
@@ -551,4 +551,41 @@ test('saving rules without tag changes writes only watchRules', { timeout: 3000 
   assert.equal(ruleWrites.length, 1);
   assert.deepEqual(Object.keys(ruleWrites[0]), ['watchRules']);
   assert.equal(f.data.retainUnmatchedWatchState, undefined);
+});
+
+test('watch notification progress writes only watchNotifyState without rewriting history', { timeout: 3000 }, async () => {
+  const f = fixture({ state: { watchRules: [rule] }, items: [apiItem('watch-fast-1'), apiItem('watch-fast-2')] });
+  await f.poll();
+  assert.equal(f.notifications.length, 2);
+  const progressWrites = f.writes.filter(w => w.watchNotifyState && (w.watchNotifyState['watch-fast-1']?.notifyCount === 1 || w.watchNotifyState['watch-fast-2']?.notifyCount === 1));
+  assert.ok(progressWrites.length >= 2);
+  assert.ok(progressWrites.every(w => !('history' in w)), 'normal watch progress updates must not rewrite full history');
+});
+
+test('markItemsRead syncs watchNotifyState.viewedAt and prevents subsequent watch reminders', { timeout: 3000 }, async () => {
+  const f = fixture({ state: { history: [entry('read-watch')], watchRules: [rule], watchNotifyState: { 'read-watch': dueState() } } });
+  await f.send({ type: 'markItemsRead', ids: ['read-watch'] });
+  assert.ok(f.data.readIds.includes('read-watch'));
+  assert.ok(f.data.watchNotifyState['read-watch'].viewedAt);
+  await f.poll();
+  assert.equal(f.notifications.length, 0);
+});
+
+test('normal notification stores stateKey in bounded notificationMetaMap and marks read by id on click', { timeout: 3000 }, async () => {
+  const existingMeta = Object.fromEntries(Array.from({ length: 205 }, (_, i) => [
+    `aihot-old-${i}`,
+    { url: `https://example.com/old-${i}`, stateKey: `old-${i}`, createdAt: Date.now() - (205 - i) * 1000 }
+  ]));
+  const f = fixture({
+    state: { notificationMetaMap: existingMeta },
+    items: [apiItem('normal-key-item', { source: { name: 'normal' } })]
+  });
+  await f.poll();
+  assert.equal(f.notifications.length, 1);
+  const notifId = f.notifications[0].id;
+  assert.ok(Object.keys(f.data.notificationMetaMap).length <= 200, 'notificationMetaMap stays bounded at <= 200 entries');
+  assert.equal(f.data.notificationMetaMap[notifId]?.stateKey, 'normal-key-item');
+  await f.click(notifId);
+  assert.ok(f.data.readIds.includes('normal-key-item'));
+  assert.equal(f.data.notificationMetaMap[notifId], undefined);
 });

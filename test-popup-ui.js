@@ -207,7 +207,7 @@ assert(/function updateBrandUnreadState\(unreadItems\)[\s\S]*?const hasUnread = 
 assert(/function updateBrandUnreadState\(unreadItems\)[\s\S]*?updatePlaybackRate\([\s\S]*?addEventListener\('animationiteration', onRest\)/.test(popupJs), '全部已读后红点加速走完当前呼吸再静止，不中途跳帧');
 assert(/function cancelBrandDotStop\(\)[\s\S]*?updatePlaybackRate\(1\)/.test(popupJs), '停止过程中又出现未读时恢复正常呼吸速度');
 assert(/function refreshUnreadNavigatorFromDom\(\)[\s\S]*?updateBrandUnreadState\(unreadItems\)/.test(popupJs), '未读状态刷新时同步 Logo 红点');
-assert(/@keyframes\s+logo-dot-breathe\s*{[\s\S]*?50%\s*{\s*opacity:\s*0\.6;\s*transform:\s*scale\(0\.6\);\s*filter:\s*drop-shadow\(0 0 3px var\(--brand-hot-glow\)\);\s*}/.test(popupHtml), 'Logo 红点最小帧使用指定尺寸、透明度与光晕');
+assert(/@keyframes\s+logo-dot-breathe\s*{[\s\S]*?50%\s*{\s*opacity:\s*0\.6;\s*transform:\s*scale\(0\.6\);\s*}/.test(popupHtml), 'Logo 红点最小帧使用指定尺寸与透明度，不在关键帧中重复动画静态光晕');
 assert(Math.abs(brandLogoDotMinimumDiameter - 2.5) < 0.01, 'Logo 红点最小帧实际直径约为 2.50px');
 
 
@@ -507,7 +507,7 @@ assert(/scrollToTopBtn\.classList\.toggle\('visible'/.test(popupJs), '置顶按�
 assert(/scrollToBottomBtn\.classList\.toggle\('visible'/.test(popupJs), '置底按钮按当前滚动位置动态显隐');
 assert(/historyList\.addEventListener\('scroll',[\s\S]*?updateHistoryScrollControls\(\)/.test(popupJs), '主列表滚动时刷新首尾导航按钮');
 assert(/scrollToTopBtn\.addEventListener\('click',[\s\S]*?scrollHistoryTo\(0\)/.test(popupJs), '置顶按钮立即跳转到列表开头');
-assert(/scrollToBottomBtn\.addEventListener\('click',[\s\S]*?scrollHistoryTo\(historyList\.scrollHeight\)/.test(popupJs), '置底按钮立即跳转到列表结尾');
+assert(/scrollToBottomBtn\.addEventListener\('click',[\s\S]*?scrollHistoryToBottom\(\)/.test(popupJs), '置底按钮通过显式置底路径跳转到列表结尾');
 assert(/historyList\.scrollTo\(\{\s*top,\s*behavior:\s*'auto'\s*}\)/.test(popupJs), '首尾导航跳过平滑滚动重绘');
 
 console.log('\n[特关UI]');
@@ -721,14 +721,14 @@ assert(/function\s+formatDateTime\(isoStr\)/.test(popupJs), '条目时间格式�
 assert(/return\s+`\$\{month}\/\$\{day}\s+\$\{hours}:\$\{minutes}`/.test(popupJs), '条目时间使用 MM/DD HH:mm 格式');
 assert(/<span class="item-source">\$\{source\}<\/span>/.test(popupJs), '来源使用可独立收缩的语义节点');
 assert(/el\.scrollWidth\s*>\s*el\.clientWidth[\s\S]*?setAttribute\('title'/.test(popupJs) && /else[\s\S]*?removeAttribute\('title'\)/.test(popupJs), '来源仅在被省略时附加原生 title 悬浮展示完整来源，未截断时不设 title');
-assert(/updateSourceTitles\(\)/.test(popupJs), '历史渲染后按需刷新来源 title');
-assert(/fontSizeEl\.addEventListener\('change',[\s\S]*?updateSourceTitles/.test(popupJs) && /fontFamilyEl\.addEventListener\('change',[\s\S]*?updateSourceTitles/.test(popupJs), '字号或字体切换后刷新来源 title，避免省略状态与提示失同步');
+assert(/function\s+scheduleTypographyVirtualRefresh\([\s\S]*?updateSourceTitles\(\)/.test(popupJs), '排版变更后清理旧来源 title 缓存以按需重新检测');
+assert(/fontSizeEl\.addEventListener\('change',[\s\S]*?scheduleTypographyVirtualRefresh/.test(popupJs) && /fontFamilyEl\.addEventListener\('change',[\s\S]*?scheduleTypographyVirtualRefresh/.test(popupJs), '字号或字体切换后通过 scheduleTypographyVirtualRefresh 刷新来源 title，避免省略状态与提示失同步');
 const itemSourceRule = popupHtml.match(/\.item-source\s*{([\s\S]*?)}/i)?.[1] || '';
 assert(hasDeclaration(itemSourceRule, 'min-width', '0'), '长来源允许在元信息行内收缩');
 assert(hasDeclaration(itemSourceRule, 'overflow', 'hidden'), '长来源隐藏溢出内容');
 assert(hasDeclaration(itemSourceRule, 'text-overflow', 'ellipsis'), '长来源使用省略号提示截断');
 assert(hasDeclaration(itemSourceRule, 'white-space', 'nowrap'), '来源保持单行以免挤高元信息行');
-assert(/<span class="item-datetime">\$\{formatDateTime\(item\.time\)}<\/span>/.test(popupJs), '每条资讯展示组合后的日期时间');
+assert(/<span class="item-datetime">\$\{formatDateTime\(item\.time(?:,\s*options\.timeMs)?\)}<\/span>/.test(popupJs), '每条资讯展示组合后的日期时间');
 const itemDateTimeRule = popupHtml.match(/\.item-datetime\s*{([\s\S]*?)}/i)?.[1] || '';
 assert(hasDeclaration(itemDateTimeRule, 'white-space', 'nowrap'), '组合日期时间始终保持在同一行');
 assert(hasDeclaration(itemDateTimeRule, 'font-variant-numeric', 'tabular-nums'), '组合日期时间使用等宽数字便于纵向扫读');
@@ -782,8 +782,8 @@ assert(/Number\.isFinite\(position\.offsetTop\)[\s\S]*?anchorKey:\s*position\.an
 assert(/function\s+buildScrollPosition\([\s\S]*?anchorKey:\s*anchor\?\.anchorKey/.test(popupReliabilityJs), '滚动位置快照保存稳定 anchorKey');
 assert(/writeScrollPosition\([\s\S]*?feedMode:\s*normalizeFeedMode\((?:feedMode|scrollCtx\.feedMode)\)/.test(popupJs), '打开条目保存滚动位置时使用归一化内容源');
 assert(/const\s+scrollAnchor\s*=\s*captureScrollAnchor\(historyList\);[\s\S]*?if\s*\(!cachedReadIds\.has\(key\)\)/.test(popupJs), '打开条目在已读状态变更前捕获滚动锚点');
-assert(/renderCache:\s*data\s*=>\s*\{[\s\S]*?renderHistory\(data,\s*\{\s*applyInitialPosition:\s*true,\s*persistWatchPins:\s*false\s*}\)/.test(popupJs), 'warm cache 只预览未读特关置顶，不污染会话置顶集合');
-assert(/renderStorage:\s*data\s*=>\s*\{[\s\S]*?const\s+scrollAnchor\s*=\s*captureScrollAnchor\(historyList\)[\s\S]*?scrollAnchor\?\.anchorUrl\s*\?[\s\S]*?scrollAnchor[\s\S]*?:[\s\S]*?applyInitialPosition:\s*true/.test(popupJs), 'warm cache 到权威 storage 的二次渲染优先保留现有内容锚点');
+assert(/renderCache:\s*data\s*=>\s*\{[\s\S]*?renderHistory\(data,\s*\{\s*applyInitialPosition:\s*true,\s*persistWatchPins:\s*false,\s*isPreviewCache:\s*true\s*}\)/.test(popupJs), 'warm cache 只预览未读特关置顶，不污染会话置顶集合');
+assert(/renderStorage:\s*data\s*=>\s*\{[\s\S]*?const\s+scrollAnchor\s*=\s*captureScrollAnchor\(historyList\)[\s\S]*?scrollAnchor\?\.anchorKey\s*\|\|\s*scrollAnchor\?\.anchorUrl[\s\S]*?scrollAnchor[\s\S]*?:[\s\S]*?applyInitialPosition:\s*true/.test(popupJs), 'warm cache 到权威 storage 的二次渲染优先保留现有内容锚点');
 assert(/<script\s+src="popup-log\.js"><\/script>/i.test(popupHtml), 'popup 首屏接入统一性能日志脚本');
 assert(/window\.__popupPerfLog/.test(popupLogJs), '统一性能日志脚本导出全局 helper');
 assert(/window\.__popupPerf\.snapshot\(\)/.test(popupJs), '拷贝日志只取统一性能日志快照');
@@ -865,18 +865,18 @@ assert(/readCommittedMode:\s*async\s*\(\)\s*=>[\s\S]*?chrome\.storage\.local\.ge
 assert(/readWarmCache:\s*\(\)\s*=>\s*readWarmPopupCache\(\)/.test(popupJs), 'popup 初始化不等待 full history 即开始 warm cache 读取');
 assert(/readFullStorage:\s*\(\)\s*=>\s*chrome\.storage\.local\.get\(POPUP_INITIAL_STORAGE_KEYS\)/.test(popupJs), 'popup 初始化并发发起 full storage 读取');
 assert(/applyStorage:[\s\S]*?observeCommittedMode\(data\.feedMode\)/.test(popupJs), '权威 mode 更新仅位于 coordinator fenced storage commit 中');
-assert(/chrome\.runtime\.sendMessage\(\{\s*type:\s*'markAllRead',\s*readAllBefore:\s*now\b/.test(markAllReadHandler), '全部已读通过 background 串行推进全局水位');
+assert(/sendRuntimeMessageWithTimeout\(\{\s*type:\s*'markAllRead',\s*readAllBefore:\s*now\b/.test(markAllReadHandler), '全部已读通过带超时的 background 消息串行推进全局水位');
 assert(/renderedWatchOnly\s*\?\s*\{\s*scope:\s*'watch'\s*}/.test(markAllReadHandler), '只看特关时全部已读只标记特关范围');
 assert(!/chrome\.storage\.local\.set\(\{[\s\S]*?readAllBefore/.test(markAllReadHandler), 'popup 不独立覆写全部已读水位');
 assert(!/watchAliases|markWatchItemsViewed\(/.test(markAllReadHandler), '全部已读由 background 原子提交全局水位与全部特关已查看状态');
 assert(/const\s+scrollAnchor\s*=\s*captureScrollAnchor\(historyList\)/.test(markAllReadHandler), '全部已读前捕获当前列表滚动锚点');
 assert(/const\s+rollbackOptimisticReadState\s*=\s*applyOptimisticReadState\(historyList\.querySelectorAll\('\.item'\),\s*markAllReadBtn\)/.test(markAllReadHandler), '全部已读乐观状态保留可同步执行的 DOM 回滚');
-assert(/applyOptimisticReadState\(historyList\.querySelectorAll\('\.item'\),\s*markAllReadBtn\);\s*restoreScrollAnchor\(historyList,\s*scrollAnchor\);\s*const\s+now/.test(markAllReadHandler), '全部已读乐观 class 切换后立即恢复滚动锚点');
+assert(!/applyOptimisticReadState\(historyList\.querySelectorAll\('\.item'\),\s*markAllReadBtn\);\s*restoreScrollAnchor\(historyList,\s*scrollAnchor\);/.test(markAllReadHandler), '全部已读字重恒定不变，乐观切 class 后不触发冗余强制回流');
 assert(!/HISTORY_SCROLL_ANCHOR_MAX_JUMP/.test(popupJs), '全部已读滚动锚点恢复不设置距离上限');
 assert(/refreshUnreadNavigatorFromDom\(\);[\s\S]*?showButtonResult\(markAllReadBtn,\s*'is-result-accent',\s*0\);\s*try\s*{\s*await\s+runMarkAllReadMutation/.test(markAllReadHandler)
   && !/onCommitted:[^}]*showButtonResult/.test(markAllReadHandler), '全部已读确认动效随乐观已读同步开始，不等待后台提交');
 assert(/onFailure:[\s\S]*?if\s*\(!committed\s*\|\|\s*markAllReadBtn\.classList\.contains\('visible'\)\)\s*{\s*showButtonResult\(markAllReadBtn,\s*'is-result-danger'/.test(markAllReadHandler), '已提交但按钮已淡出隐藏时不再挂失败反馈，避免残留 class');
-assert(/await\s+runMarkAllReadMutation\(\{[\s\S]*?rollback:\s*\(\)\s*=>\s*\{\s*rollbackOptimisticReadState\(\);\s*restoreScrollAnchor\(historyList,\s*scrollAnchor\);\s*}[\s\S]*?reload:\s*\(\)\s*=>\s*loadHistory\(undefined,\s*\{\s*immediate:\s*true,\s*forceRender:\s*true,\s*scrollAnchor\s*}\)/.test(markAllReadHandler), '全部已读失败回滚 class 后立即恢复滚动锚点，再执行权威刷新');
+assert(/await\s+runMarkAllReadMutation\(\{[\s\S]*?rollback:\s*\(\)\s*=>\s*\{[\s\S]*?rollbackOptimisticReadState\(\);[\s\S]*?restoreScrollAnchor\(historyList,\s*scrollAnchor\);\s*}[\s\S]*?reload:\s*\(\)\s*=>\s*loadHistory\(undefined,\s*\{\s*immediate:\s*true,\s*forceRender:\s*true,\s*scrollAnchor\s*}\)/.test(markAllReadHandler), '全部已读失败回滚 class 后立即恢复滚动锚点，再执行权威刷新');
 assert(/onFailure:\s*\(\{\s*committed,\s*recovered\s*}\)\s*=>\s*\{[\s\S]*?if\s*\(committed\s*&&\s*recovered\)\s*return[;\s]*[\s\S]*?committed\s*\?[\s\S]*?列表刷新失败[\s\S]*?:\s*'全部已读失败，请重试。'/.test(markAllReadHandler), '后台已提交且刷新重试成功时才静默，mutation 失败仍提示');
 assert(/commit:\s*\(data,\s*context\)\s*=>\s*\{[\s\S]*?renderHistory\(data,\s*\{[\s\S]*?skipUnchanged:\s*!context\.forceRender[\s\S]*?scrollAnchor:\s*context\.scrollAnchor[\s\S]*?}\)/.test(popupJs), 'history load commit 将强制重绘和滚动锚点传给列表渲染');
 assert(/renderHistory\(data,\s*\{[\s\S]*?applyInitialPosition:\s*context\.applyInitialPosition/.test(popupJs), '冷骨架被普通 load 抢占时仍应用配置的初始定位');
@@ -949,10 +949,33 @@ assert(/设置面板(?:使用原生折叠分组，打开设置时|按 `常规 \/
 assert(!/默认只展开 `常规`/.test(agentsMd), 'AGENTS 不再描述默认展开常规');
 
 console.log('\n[已读层级]');
-assert(/\.item\.read \.item-title\s*{\s*color:\s*color-mix\(in oklab, var\(--text-unread-2\) 75%, var\(--text-read\)\);/.test(popupHtml)
-  && /\.item\.read \.item-summary\s*{\s*color:\s*color-mix\(in oklab, var\(--text-read\) 90%, var\(--bg\)\);/.test(popupHtml)
-  && /\.item\.read \.item-meta\s*{\s*color:\s*color-mix\(in oklab, var\(--text-3\) 86%, var\(--bg\)\);/.test(popupHtml), '已读标题、摘要、元信息只压明度，三层不并档');
-assert(/\.item\.read \.watch-badge\s*{[\s\S]*?color:\s*color-mix\(in oklab, var\(--accent\) 78%, var\(--bg\)\)/.test(popupHtml) && /\.item\.read \.cat-tag\.cat-model \{ color: color-mix\(in oklab, var\(--cat-model\) 80%, var\(--bg\)\)/.test(popupHtml), '已读的特关与分类标签向底色后退，保留色相');
+const sharedThemeReadRule = popupHtml.match(/\[data-theme\]\s*{([\s\S]*?)}/i)?.[1] || '';
+assert(hasDeclaration(sharedThemeReadRule, '--read-title', /color-mix\(in oklab, var\(--text-unread-2\) 75%, var\(--text-read\)\)/)
+  && hasDeclaration(sharedThemeReadRule, '--read-summary', /color-mix\(in oklab, var\(--text-read\) 90%, var\(--bg\)\)/)
+  && hasDeclaration(sharedThemeReadRule, '--read-meta', /color-mix\(in oklab, var\(--text-3\) 86%, var\(--bg\)\)/)
+  && /\.item\.read \.item-title\s*{\s*color:\s*var\(--read-title\);/.test(popupHtml)
+  && /\.item\.read \.item-summary\s*{\s*color:\s*var\(--read-summary\);/.test(popupHtml)
+  && /\.item\.read \.item-meta\s*{\s*color:\s*var\(--read-meta\);/.test(popupHtml), '已读标题、摘要、元信息通过主题级变量只压明度，三层不并档');
+assert(hasDeclaration(sharedThemeReadRule, '--read-watch-fg', /color-mix\(in oklab, var\(--accent\) 78%, var\(--bg\)\)/)
+  && hasDeclaration(sharedThemeReadRule, '--read-cat-model-fg', /color-mix\(in oklab, var\(--cat-model\) 80%, var\(--bg\)\)/)
+  && /\.item\.read \.watch-badge\s*{[\s\S]*?color:\s*var\(--read-watch-fg\)/.test(popupHtml)
+  && /\.item\.read \.cat-tag\.cat-model \{ color: var\(--read-cat-model-fg\);/.test(popupHtml), '已读的特关与分类标签通过主题级变量向底色后退，保留色相');
+
+console.log('\n[Wave 2 性能与稳定性约束]');
+const headHtml = popupHtml.match(/<head>([\s\S]*?)<\/head>/i)?.[1] || '';
+assert(/<script src="popup-log\.js"><\/script>/.test(headHtml) && /<script src="popup-boot\.js"><\/script>/.test(headHtml), 'head 保留日志与防闪烁启动脚本');
+assert(!/feed-state\.js|watch-rules\.js|sync-config\.js|popup-reliability\.js/.test(headHtml), '非首帧脚本不阻塞 head 解析与骨架绘制');
+assert(hasDeclaration(mainListRule, 'contain', /layout style paint/), '主列表启用 layout/style/paint 渲染隔离');
+assert(hasDeclaration(itemRule, 'contain', /layout style/), '列表条目启用 layout/style 隔离');
+assert(/settingsBtn\.addEventListener\('click',[\s\S]*?setSettingsOpen\(nextOpen\)/.test(popupJs), '设置按钮点击走 setSettingsOpen，减少动态效果下也刷新边缘滚动按钮');
+assert(/historyList\.addEventListener\('mouseover',\s*handleSourceTitleHover/.test(popupJs) && /historyList\.addEventListener\('focusin',\s*handleSourceTitleHover/.test(popupJs), '来源省略 title 改为悬浮/聚焦按需 O(1) 委托检测');
+assert(/getActiveWatchRuleIdSet\(watchRules\)/.test(popupJs), 'renderHistory 外层单次构建特关启用规则 Set');
+assert(/const POPUP_META_CACHE_KEY = 'popupMetaCache'/.test(popupJs) && /const POPUP_PREVIEW_CACHE_KEY = 'popupPreviewCache'/.test(popupJs), '热缓存拆分为轻量元数据与有限预览列表');
+assert(/readPopupMetaCache\(\)\?\.feedMode/.test(popupJs), '启动阶段仅读轻量 meta cache，不解析全量历史');
+assert(!/browserSyncEnabledEl\.addEventListener\('change',[\s\S]*?if \(context\.source/.test(popupJs) && !/exportConfigBtn\.addEventListener\('click',[\s\S]*?if \(context\.source/.test(popupJs), '同步开关与配置导出不再引用未定义的 context 变量');
+assert(/Object\.prototype\.hasOwnProperty\.call\(CATEGORY_MAP,\s*category\)/.test(popupJs), '分类查找防御原型链键名');
+assert(/BOOT_LOG_RESERVE\s*=\s*50/.test(popupLogJs) && /SCROLL_EVENT_SAMPLE_MS\s*=\s*250/.test(popupLogJs), '性能日志保护启动头并采样滚动事件');
+assert(/\['small',\s*'medium',\s*'large',\s*'xlarge',\s*'xxlarge'\]\.includes\(size\)/.test(popupBootJs), 'boot 阶段校验五档字号白名单');
 
 console.log('\n[前后端默认配置与热缓存一致性]');
 const bgSourceForCheck = fs.readFileSync(require('path').join(__dirname, 'background.js'), 'utf8');
@@ -966,6 +989,12 @@ assert(
 assert(
   new RegExp(`const DEFAULT_INTERVAL = ${bgDefaultInterval};`).test(popupJs),
   'popup.js 的 DEFAULT_INTERVAL 与 background.js 一致'
+);
+assert(/const MIN_INTERVAL = 5;/.test(bgSourceForCheck), 'background.js 定义 MIN_INTERVAL = 5');
+assert(/const MIN_INTERVAL = 5;/.test(popupJs), 'popup.js 定义 MIN_INTERVAL = 5');
+assert(
+  !/<select[^>]*id="interval"(?:(?!(<\/select>))[\s\S])*?<option value="2">/.test(popupHtml),
+  'popup.html 检查频率不再包含 2 分钟选项'
 );
 assert(
   !/if \(arr\.length > 100\) arr\.splice\(0, arr\.length - 100\)/.test(popupJs),

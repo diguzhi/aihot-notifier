@@ -1,23 +1,43 @@
 (function () {
   const perfLog = window.__popupPerfLog || function () {};
   perfLog('boot-start');
-  var theme = localStorage.getItem('theme') || 'dark';
-  var font = localStorage.getItem('fontFamily') || 'system';
-  var size = localStorage.getItem('fontSize') || 'medium';
+  const readStorage = (key, fallback) => {
+    try {
+      return localStorage.getItem(key) || fallback;
+    } catch (_e) {
+      return fallback;
+    }
+  };
+  const writeStorage = (key, value) => {
+    try {
+      localStorage.setItem(key, value);
+    } catch (_e) {
+      // Ignore storage write failures during boot.
+    }
+  };
+
+  var theme = readStorage('theme', 'dark');
+  var font = readStorage('fontFamily', 'system');
+  var size = readStorage('fontSize', 'medium');
 
   if (!['dark', 'green-dark', 'chrome-dark', 'slate-night'].includes(theme)) {
     theme = 'dark';
-    localStorage.setItem('theme', theme);
+    writeStorage('theme', theme);
   }
 
   if (font === 'noto-sans') {
     font = 'system';
-    localStorage.setItem('fontFamily', font);
+    writeStorage('fontFamily', font);
   }
 
   if (!['system', 'noto-serif', 'lxgw'].includes(font)) {
     font = 'system';
-    localStorage.setItem('fontFamily', font);
+    writeStorage('fontFamily', font);
+  }
+
+  if (!['small', 'medium', 'large', 'xlarge', 'xxlarge'].includes(size)) {
+    size = 'medium';
+    writeStorage('fontSize', size);
   }
 
   document.documentElement.setAttribute('data-theme', theme);

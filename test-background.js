@@ -3414,6 +3414,1387 @@ async function runTests() {
     'alarm 空历史第2页503时首页新条目落盘并通知，且不提交 ETag 与补拉水位'
   );
 
+  console.log('\n[Wave 2: P0-2 配额溢出与存量 null continuation 自愈]');
+  {
+    const hugeCont = { active: true, id: 'c1', cursor: 'x'.repeat(200) };
+    const hugeState = backgroundApi.boundCanonicalStorageState({
+      history: [],
+      readIds: Array.from({ length: 100 }, (_, i) => `r-${i}`),
+      watchNotifyState: Object.fromEntries(Array.from({ length: 50000 }, (_, i) => [`k-${i}`, { pad: 'z'.repeat(150) }])),
+      retainUnmatchedWatchState: true,
+      allFeedContinuation: hugeCont
+    });
+    assert(
+      hugeState.allFeedContinuation && typeof hugeState.allFeedContinuation === 'object' && hugeState.allFeedContinuation.active === false,
+      'boundCanonicalStorageState 极端溢出兜底写入 { active: false } 而非 null'
+    );
+
+    resetState({ feedMode: 'all', allFeedContinuation: null });
+    fetchImpl = async () => ({ ok: true, json: async () => v1Page([v1Item({ id: 'after-null-cont' })]) });
+    await onStartupHandler();
+    const afterNullPoll = await sendMessage({ type: 'pollNow' });
+    assert(
+      afterNullPoll.ok === true &&
+      storageData.allFeedContinuation &&
+      storageData.allFeedContinuation.active === false &&
+      storageData.history.some(item => item.id === 'after-null-cont'),
+      '存量 allFeedContinuation=null 在 startup 与 pollNow 下自动自愈不崩溃'
+    );
+  }
+
+  console.log('\n[Wave 2: P0-1 满载合并性能与 historyRevision 递增]');
+  {
+    const baseHistory = Array.from({ length: 2500 }, (_, i) => ({
+      id: `perf-item-${i}`,
+      title: `性能条目 ${i}`,
+      source: '普通来源',
+      url: `https://example.com/perf-${i}`,
+      permalink: `https://aihot.news/items/perf-${i}`,
+      time: new Date(Date.now() - i * 1000).toISOString(),
+      discoveredAt: new Date(Date.now() - i * 1000).toISOString(),
+      selected: i % 10 === 0
+    }));
+    const incomingBatch = [
+      ...Array.from({ length: 250 }, (_, i) => v1Item({
+        id: `perf-item-${i}`,
+        title: `更新条目 ${i}`,
+        links: { original: `https://example.com/perf-${i}`, aihot: `https://aihot.news/items/perf-${i}` }
+      })),
+      ...Array.from({ length: 250 }, (_, i) => v1Item({
+        id: `perf-new-${i}`,
+        title: `新增条目 ${i}`,
+        links: { original: `https://example.com/perf-new-${i}`, aihot: `https://aihot.news/items/perf-new-${i}` }
+      }))
+    ];
+    resetState({ feedMode: 'all', history: baseHistory, historyRevision: 10 });
+    fetchImpl = async () => ({ ok: true, json: async () => v1Page(incomingBatch) });
+    const t0 = Date.now();
+    const perfReply = await sendMessage({ type: 'pollNow' });
+    const elapsedMs = Date.now() - t0;
+    assert(
+      perfReply.ok === true &&
+      storageData.history.length === 2500 &&
+      storageData.historyRevision === 11 &&
+      elapsedMs < 500,
+      `2500×500 合并去重与落盘快速完成 (${elapsedMs}ms) 且 historyRevision 严格递增`
+    );
+  }
+
+  console.log('\n[Wave 2: P0-3 网络 I/O 移出 stateMutationQueue（轮询期间交互零阻塞）]');
+  {
+    resetState({
+      feedMode: 'all',
+      history: [{
+        id: 'existing-interactive',
+        title: '已有条目',
+        url: 'https://example.com/existing-interactive',
+        time: new Date().toISOString(),
+        discoveredAt: new Date().toISOString()
+      }]
+    });
+    let releaseSlowPoll;
+    let slowPollStarted = false;
+    fetchImpl = () => {
+      slowPollStarted = true;
+      return new Promise(resolve => {
+        releaseSlowPoll = () => resolve({
+          ok: true,
+          json: async () => v1Page([v1Item({ id: 'slow-poll-new' })])
+        });
+      });
+    };
+    const slowPoll = onAlarmHandler({ name: 'aihot-poll' });
+    assert(await waitFor(() => slowPollStarted), '慢速后台轮询已进入网络等待');
+    const readDuringPoll = await sendMessageWithTimeout({ type: 'markItemsRead', ids: ['existing-interactive'] }, 200);
+    const syncStateDuringPoll = await sendMessageWithTimeout({ type: 'getConfigSyncState' }, 200);
+    assert(
+      readDuringPoll.ok === true &&
+      !readDuringPoll.timeout &&
+      syncStateDuringPoll.ok === true &&
+      !syncStateDuringPoll.timeout &&
+      storageData.readIds.includes('existing-interactive'),
+      '后台轮询网络等待期间 markItemsRead 与 getConfigSyncState 立即完成不被阻塞'
+    );
+    releaseSlowPoll();
+    await slowPoll;
+    assert(
+      storageData.history.some(item => item.id === 'slow-poll-new') &&
+      storageData.readIds.includes('existing-interactive'),
+      '慢速轮询完成后合并新数据且保留并发期间提交的已读状态'
+    );
+  }
+
+  console.log('\n[Wave 2: P0-4 冷启动版本已就绪不读 history 与 markWatchViewed 无变化不写盘]');
+  {
+    resetState({
+      canonicalHistoryVersion: 1,
+      apiNormalizationVersion: 1,
+      historyRetentionVersion: 1,
+      history: [{ id: 'cold-keep', url: 'https://example.com/cold-keep', time: new Date().toISOString(), discoveredAt: new Date().toISOString() }],
+      watchNotifyState: { 'existing-w': { viewedAt: '' } }
+    });
+    const originalGet = chrome.storage.local.get;
+    const coldReadKeys = [];
+    chrome.storage.local.get = (keys) => {
+      coldReadKeys.push(keys);
+      return originalGet(keys);
+    };
+    delete require.cache[require.resolve('./background.js')];
+    require('./background.js');
+    await sendMessage({ type: 'configChanged' });
+    chrome.storage.local.get = originalGet;
+    const coldReadHistory = coldReadKeys.some(k =>
+      k === 'history' ||
+      k == null ||
+      (Array.isArray(k) && k.includes('history'))
+    );
+    assert(!coldReadHistory, '版本已就绪时 SW 冷启动全阶段均不读取 6 MiB history');
+
+    let watchWriteCount = 0;
+    storageSetImpl = values => {
+      if (Object.prototype.hasOwnProperty.call(values, 'watchNotifyState')) watchWriteCount++;
+      Object.assign(storageData, values);
+      return Promise.resolve();
+    };
+    await sendMessage({ type: 'markWatchViewed', urls: ['non-existent-key'] });
+    storageSetImpl = null;
+    assert(watchWriteCount === 0, 'markWatchViewed 无匹配变化时不触发无意义 storage.set');
+  }
+
+  console.log('\n[Wave 2: API v2.0.0 已知 ID 早停、Cache-Control 短路、分模式水位与 ETag 续拉落盘]');
+  {
+    const knownHistory = Array.from({ length: 15 }, (_, i) => ({
+      id: `known-${i}`,
+      title: `已知 ${i}`,
+      url: `https://example.com/known-${i}`,
+      permalink: `https://aihot.news/items/known-${i}`,
+      time: new Date(Date.now() - (i + 1) * 60000).toISOString(),
+      discoveredAt: new Date(Date.now() - (i + 1) * 60000).toISOString()
+    }));
+    const recentFullPollAt = new Date(Date.now() - 10 * 60000).toISOString();
+    resetState({
+      feedMode: 'all',
+      history: knownHistory,
+      historyRevision: 1,
+      lastItemsPollAt: recentFullPollAt,
+      lastItemsPollMode: 'all',
+      lastItemsPollAtByMode: { all: recentFullPollAt }
+    });
+    let incrementalRequests = 0;
+    let seenAcceptHeader = '';
+    fetchImpl = async (_url, options = {}) => {
+      incrementalRequests++;
+      seenAcceptHeader = options.headers?.Accept || '';
+      return {
+        ok: true,
+        status: 200,
+        headers: new Headers({ ETag: 'W/"inc-head"', 'Cache-Control': 'public, max-age=60' }),
+        json: async () => v1Page([
+          v1Item({ id: 'brand-new-top', links: { original: 'https://example.com/brand-new-top', aihot: 'https://aihot.news/items/brand-new-top' } }),
+          ...knownHistory.slice(0, 10).map(h => v1Item({ id: h.id, links: { original: h.url, aihot: h.permalink } }))
+        ], { hasMore: true, nextCursor: 'should-not-fetch-page-2' })
+      };
+    };
+    await onAlarmHandler({ name: 'aihot-poll' });
+    const allUrl = 'https://aihot.news/api/v1/items?mode=all&window=7d&limit=100';
+    assert(
+      incrementalRequests === 1 &&
+      seenAcceptHeader === 'application/json' &&
+      storageData.history.some(item => item.id === 'brand-new-top') &&
+      storageData.apiFingerprintEtags?.[allUrl] === 'W/"inc-head"' &&
+      storageData.lastItemsPollAt === recentFullPollAt &&
+      storageData.allFeedContinuation?.active !== true,
+      '增量模式页尾连续 >=10 条命中已知 ID 时 1 页早停，提交首页 ETag 且不推进 6h 全窗水位，并携带 Accept: application/json'
+    );
+
+    // Cache-Control max-age=60 freshUntil 0ms short-circuit
+    incrementalRequests = 0;
+    await onAlarmHandler({ name: 'aihot-poll' });
+    assert(incrementalRequests === 0, 'Cache-Control max-age 有效期内自动轮询 0ms 短路不发网络请求');
+
+    // Full-window safety poll bypasses freshUntil & early-stop
+    storageData.lastItemsPollAt = new Date(Date.now() - 7 * 60 * 60 * 1000).toISOString();
+    let safetyFullPages = 0;
+    fetchImpl = async (url) => {
+      safetyFullPages++;
+      const hasCursor = new URL(url).searchParams.has('cursor');
+      return {
+        ok: true,
+        status: 200,
+        headers: new Headers({ ETag: 'W/"safety-full"' }),
+        json: async () => v1Page(
+          hasCursor
+            ? [v1Item({ id: 'safety-page-2-item', links: { original: 'https://example.com/sp2', aihot: 'https://aihot.news/items/sp2' } })]
+            : knownHistory.slice(0, 10).map(h => v1Item({ id: h.id, links: { original: h.url, aihot: h.permalink } })),
+          { hasMore: !hasCursor, nextCursor: hasCursor ? null : 'safety-p2' }
+        )
+      };
+    };
+    await onAlarmHandler({ name: 'aihot-poll' });
+    assert(safetyFullPages === 2 && storageData.history.some(item => item.id === 'safety-page-2-item'), '6h 安全补拉绕过 freshUntil 与早停，完整拉取全窗');
+  }
+
+  console.log('\n[Wave 2: pendingPage1Etag 跨续拉持久化落盘]');
+  {
+    resetState({ feedMode: 'all' });
+    let pageNum = 0;
+    fetchImpl = async (url) => {
+      const cursor = new URL(url).searchParams.get('cursor');
+      if (cursor === 'cont-final') {
+        return {
+          ok: true,
+          status: 200,
+          headers: new Headers({ ETag: 'W/"cont-page-2-must-not-win"' }),
+          json: async () => v1Page([v1Item({ id: 'cont-etag-p2', links: { original: 'https://example.com/cep2', aihot: 'https://aihot.news/items/cep2' } })])
+        };
+      }
+      pageNum++;
+      return {
+        ok: true,
+        status: 200,
+        headers: new Headers({ ETag: pageNum === 1 ? 'W/"all-page-1-etag"' : `W/"all-page-${pageNum}"` }),
+        json: async () => v1Page([v1Item({ id: `cont-etag-${pageNum}`, links: { original: `https://example.com/ce-${pageNum}`, aihot: `https://aihot.news/items/ce-${pageNum}` } })], {
+          hasMore: true,
+          nextCursor: pageNum === 20 ? 'cont-final' : `cont-p-${pageNum + 1}`
+        })
+      };
+    };
+    await onAlarmHandler({ name: 'aihot-poll' });
+    assert(storageData.allFeedContinuation?.pendingPage1Etag === 'W/"all-page-1-etag"', '自动 all 截断时将首页 ETag 持久化进 allFeedContinuation');
+    await onAlarmHandler({ name: 'aihot-all-continuation' });
+    const allUrl = 'https://aihot.news/api/v1/items?mode=all&window=7d&limit=100';
+    const etagSaved = await waitFor(() => storageData.apiFingerprintEtags?.[allUrl] === 'W/"all-page-1-etag"', 100);
+    assert(etagSaved, '续拉完成后落盘首页 pendingPage1Etag，不被续页 ETag 覆盖');
+  }
+
+  console.log('\n[Wave 2: 566/567 自动硬退避 + 手动破冰、problem.retryAfter、Retry-After 边界、406 与 invalid_cursor 自愈]');
+  {
+    resetState({ feedMode: 'selected' });
+    const before566 = Date.now();
+    fetchImpl = async () => new Response('WAF blocked', { status: 566 });
+    const reply566 = await sendMessage({ type: 'pollNow' });
+    const manual566Ms = new Date(storageData.manualBackoffUntil || 0).getTime();
+    assert(
+      reply566.ok === false &&
+      reply566.status === 566 &&
+      storageData.pollBackoffScope === 'auto' &&
+      storageData.pollBackoffStatus === 566 &&
+      new Date(storageData.nextAllowedPollAt).getTime() >= before566 + 59 * 60000 &&
+      manual566Ms >= before566 + 59000 &&
+      manual566Ms <= before566 + 65000 &&
+      reply566.nextAllowedPollAt === storageData.manualBackoffUntil,
+      '566 WAF 限流触发 60 分钟自动轮询退避 + 60 秒手动防连点冷却并透传 manualBackoffUntil'
+    );
+    const second566 = await sendMessage({ type: 'pollNow' });
+    assert(
+      second566.ok === false &&
+      second566.backoff === true &&
+      second566.status === 566 &&
+      second566.nextAllowedPollAt === storageData.manualBackoffUntil,
+      '566 60 秒手动冷却期内二次刷新保持 status=566、backoff=true 且透传 manualBackoffUntil'
+    );
+
+    // After 60s manual cooldown expires while 60m auto pause stays active: auto poll still skips, manual breaks ice
+    storageData.manualBackoffUntil = new Date(Date.now() - 1000).toISOString();
+    let autoFetchedDuring566 = false;
+    fetchImpl = async () => {
+      autoFetchedDuring566 = true;
+      return { ok: true, status: 200, json: async () => v1Page([]) };
+    };
+    await onAlarmHandler({ name: 'aihot-poll' });
+    assert(!autoFetchedDuring566 && Boolean(storageData.nextAllowedPollAt), '566 手动冷却过期后，60 分钟内的后台自动轮询仍严格暂停');
+
+    let manualBreakoutFetched = false;
+    fetchImpl = async () => {
+      manualBreakoutFetched = true;
+      return { ok: true, status: 200, json: async () => v1Page([v1Item({ id: 'waf-breakout-item', selected: true })]) };
+    };
+    const breakoutReply = await sendMessage({ type: 'pollNow' });
+    assert(
+      manualBreakoutFetched &&
+      breakoutReply.ok === true &&
+      storageData.nextAllowedPollAt === '' &&
+      storageData.manualBackoffUntil === '' &&
+      storageData.pollBackoffScope === '' &&
+      storageData.pollBackoffStatus === 0 &&
+      storageData.failCount === 0,
+      '566 60 秒后允许手动刷新破冰，成功后立即清空全部自动/手动退避状态'
+    );
+
+    // Continuation 567 writes 60m auto backoff + 60s manual cooldown + 30m full-scan cooldown without incrementing failCount
+    resetState({
+      feedMode: 'all',
+      allFeedContinuation: { active: true, id: 'cont-567', cursor: 'c-567', retryAttempts: 0, retryAt: '' }
+    });
+    const beforeCont567 = Date.now();
+    fetchImpl = async () => new Response('WAF 567', { status: 567 });
+    await onAlarmHandler({ name: 'aihot-all-continuation' });
+    await waitFor(() => storageData.allFeedContinuation?.active === false, 100);
+    assert(
+      storageData.pollBackoffScope === 'auto' &&
+      storageData.pollBackoffStatus === 567 &&
+      new Date(storageData.nextAllowedPollAt).getTime() >= beforeCont567 + 59 * 60000 &&
+      new Date(storageData.manualBackoffUntil).getTime() >= beforeCont567 + 59000 &&
+      new Date(storageData.allFullScanCooldownUntil).getTime() >= beforeCont567 + 29 * 60000 &&
+      storageData.failCount === 0,
+      '续拉遇 567 写入 60 分钟 auto 退避 + 60 秒手动冷却 + 30 分钟全量冷却，且严格不递增 failCount'
+    );
+
+    // Retry-After: 0 on 429 must NOT skip backoff
+    resetState({ feedMode: 'selected' });
+    const beforeZeroRa = Date.now();
+    fetchImpl = async () => new Response('{}', { status: 429, headers: { 'Retry-After': '0' } });
+    await sendMessage({ type: 'pollNow' });
+    assert(
+      storageData.pollBackoffScope === 'all' &&
+      new Date(storageData.nextAllowedPollAt).getTime() >= beforeZeroRa + 44000,
+      '429 带 Retry-After: 0 不再跳过退避，回退 45s 冷却'
+    );
+
+    // Retry-After huge value clamped to 2h
+    resetState({ feedMode: 'selected' });
+    const beforeHugeRa = Date.now();
+    fetchImpl = async () => new Response('{}', { status: 429, headers: { 'Retry-After': '9999999' } });
+    await sendMessage({ type: 'pollNow' });
+    assert(
+      new Date(storageData.nextAllowedPollAt).getTime() <= beforeHugeRa + 2 * 60 * 60 * 1000 + 2000,
+      '异常超大 Retry-After 被上限夹紧至 2 小时，防止永久锁死'
+    );
+
+    // problem.retryAfter in JSON body without Retry-After header
+    resetState({ feedMode: 'selected' });
+    const beforeBodyRa = Date.now();
+    fetchImpl = async () => new Response(JSON.stringify({ status: 503, code: 'overloaded', retryAfter: 120 }), { status: 503 });
+    const bodyRaReply = await sendMessage({ type: 'pollNow' });
+    assert(
+      bodyRaReply.ok === false &&
+      storageData.pollBackoffScope === 'all' &&
+      new Date(storageData.nextAllowedPollAt).getTime() >= beforeBodyRa + 119000,
+      'Problem JSON retryAfter 在缺失 HTTP Retry-After 头时生效'
+    );
+
+    // 406 compression_required auto backoff
+    resetState({ feedMode: 'selected' });
+    fetchImpl = async () => new Response(JSON.stringify({ status: 406, code: 'compression_required' }), { status: 406 });
+    await sendMessage({ type: 'pollNow' });
+    assert(storageData.pollBackoffScope === 'auto' && Boolean(storageData.nextAllowedPollAt), '406 compression_required 写入 auto 退避');
+
+    // Continuation 400 invalid_cursor self-heals without bumping failCount
+    resetState({
+      feedMode: 'all',
+      allFeedContinuation: { active: true, id: 'cont-bad-cursor', cursor: 'expired-c', retryAttempts: 0, retryAt: '' }
+    });
+    fetchImpl = async () => new Response(JSON.stringify({ status: 400, code: 'invalid_cursor' }), { status: 400 });
+    await onAlarmHandler({ name: 'aihot-all-continuation' });
+    await waitFor(() => storageData.allFeedContinuation?.active === false, 100);
+    assert(storageData.allFeedContinuation?.active === false && storageData.failCount === 0, '续拉遇 400 invalid_cursor 自动清游标自愈且不递增 failCount');
+
+    // Expired continuation expiresAt is cleaned on startup without fetching
+    let expiredContFetched = false;
+    resetState({
+      feedMode: 'all',
+      allFeedContinuation: {
+        active: true,
+        id: 'cont-expired',
+        cursor: 'old-cursor',
+        retryAttempts: 0,
+        retryAt: '',
+        expiresAt: new Date(Date.now() - 60000).toISOString()
+      }
+    });
+    fetchImpl = async () => { expiredContFetched = true; return { ok: true, json: async () => v1Page([]) }; };
+    await onAlarmHandler({ name: 'aihot-all-continuation' });
+    assert(!expiredContFetched && storageData.allFeedContinuation?.active === false, '超过 expiresAt 的续拉状态自动静默清理不再发请求');
+  }
+
+  console.log('\n[Wave 2: 精选增量账本 /api/v1/selected/snapshot + /api/v1/selected/changes]');
+  {
+    resetState({ feedMode: 'selected' });
+    const ledgerUrls = [];
+    fetchImpl = async (url, options = {}) => {
+      ledgerUrls.push({ url, inm: options.headers?.['If-None-Match'] || '' });
+      if (url.includes('/api/v1/selected/snapshot')) {
+        return { ok: true, status: 200, headers: new Headers(), json: async () => ({ schemaVersion: 1, cursor: 'ax1-seed-cursor', items: [] }) };
+      }
+      if (url.includes('/api/v1/selected/changes')) {
+        if (options.headers?.['If-None-Match'] === 'W/"changes-1"') {
+          return { status: 304, headers: new Headers({ ETag: 'W/"changes-1"' }) };
+        }
+        if (url.includes('cursor=ax1-need-rebuild')) {
+          return new Response(JSON.stringify({ status: 409, code: 'snapshot_required' }), { status: 409 });
+        }
+        return {
+          ok: true,
+          status: 200,
+          headers: new Headers({ ETag: 'W/"changes-1"' }),
+          json: async () => ({
+            schemaVersion: 1,
+            nextCursor: 'ax1-cursor-2',
+            hasMore: false,
+            changes: [
+              { op: 'upsert', item: v1Item({ id: 'ledger-upserted', title: '账本新增精选', selected: true, links: { original: 'https://example.com/lu', aihot: 'https://aihot.news/items/lu' } }) },
+              { op: 'remove', id: 'ledger-initial' }
+            ]
+          })
+        };
+      }
+      return {
+        ok: true,
+        status: 200,
+        headers: new Headers({ ETag: 'W/"sel-items-1"' }),
+        json: async () => ({ schemaVersion: 1, ...v1Page([v1Item({ id: 'ledger-initial', selected: true, links: { original: 'https://example.com/li', aihot: 'https://aihot.news/items/li' } })]) })
+      };
+    };
+
+    // 1. Initial selected poll with schemaVersion: 1 seeds selectedChangesCursor
+    await sendMessage({ type: 'pollNow' });
+    assert(
+      storageData.selectedChangesCursor === 'ax1-seed-cursor' &&
+      storageData.history.find(item => item.id === 'ledger-initial')?.selected === true,
+      'selected 响应含 schemaVersion=1 时自动通过 /selected/snapshot 播种 selectedChangesCursor'
+    );
+
+    // 2. Next poll uses /selected/changes: upserts new & removes (de-selects) old!
+    await onAlarmHandler({ name: 'aihot-poll' });
+    assert(
+      storageData.selectedChangesCursor === 'ax1-cursor-2' &&
+      storageData.history.find(item => item.id === 'ledger-upserted')?.selected === true &&
+      storageData.history.find(item => item.id === 'ledger-initial')?.selected === false,
+      '/api/v1/selected/changes 支持 op=upsert 与 op=remove（撤选置 selected=false）并推进游标'
+    );
+
+    // 3. 409 snapshot_required automatically re-seeds and rebuilds via /api/v1/items
+    storageData.selectedChangesCursor = 'ax1-need-rebuild';
+    await sendMessage({ type: 'pollNow' });
+    assert(
+      storageData.selectedChangesCursor === 'ax1-seed-cursor' &&
+      storageData.history.find(item => item.id === 'ledger-initial')?.selected === true,
+      'selected/changes 返回 409 snapshot_required 时自动重播快照游标并重建 7d 窗口'
+    );
+
+    // 4. Snapshot seed failure silently falls back without failing poll
+    resetState({ feedMode: 'selected' });
+    fetchImpl = async (url) => {
+      if (url.includes('/api/v1/selected/snapshot')) return new Response('unavailable', { status: 500 });
+      return {
+        ok: true,
+        status: 200,
+        headers: new Headers(),
+        json: async () => ({ schemaVersion: 1, ...v1Page([v1Item({ id: 'fallback-ok', selected: true })]) })
+      };
+    };
+    const fallbackReply = await sendMessage({ type: 'pollNow' });
+    assert(fallbackReply.ok === true && storageData.history.some(item => item.id === 'fallback-ok') && !storageData.selectedChangesCursor, 'snapshot 种子失败静默降级为标准 /items 不导致轮询失败');
+  }
+
+  console.log('\n[Wave 2: 首装不重复双拉、云同步分片乱序事件与损坏 storage 容错]');
+  {
+    resetState({ feedMode: 'all', interval: 15 });
+    fetchImpl = async () => ({
+      ok: true,
+      status: 200,
+      headers: new Headers({ ETag: 'W/"install-etag"' }),
+      json: async () => v1Page([v1Item({ id: 'install-once' })])
+    });
+    await onInstalledHandler({ reason: 'install' });
+    const installAlarm = alarmCreateCalls.find(c => c.name === 'aihot-poll');
+    const allUrl = 'https://aihot.news/api/v1/items?mode=all&window=7d&limit=100';
+    assert(
+      installAlarm?.info?.delayInMinutes === 15 &&
+      storageData.apiFingerprintEtags?.[allUrl] === 'W/"install-etag"' &&
+      Boolean(storageData.lastItemsPollAt),
+      '首次安装保存首页 ETag 与补拉水位，并将首次 alarm 延迟设为正常 config.interval 消除 6 秒双拉'
+    );
+
+    // Corrupted storage recovery
+    resetState({
+      feedMode: 'all',
+      history: 'corrupted-not-array',
+      readIds: null,
+      apiFingerprintEtags: null,
+      watchNotifyState: { bad: null },
+      allFeedContinuation: null
+    });
+    fetchImpl = async () => ({ ok: true, json: async () => v1Page([v1Item({ id: 'recovered-from-corrupt' })]) });
+    const corruptReply = await sendMessage({ type: 'pollNow' });
+    assert(corruptReply.ok === true && storageData.history.some(item => item.id === 'recovered-from-corrupt'), '损坏 storage（非数组 history/readIds、null ETag/continuation）可自动恢复');
+
+    // Malformed onMessage does not throw synchronously
+    let malformedThrew = false;
+    try { onMessageHandler(null, {}, () => {}); } catch (_e) { malformedThrew = true; }
+    assert(!malformedThrew, 'onMessage 收到 null/非法消息不抛出同步异常');
+  }
+
+  console.log('\n[Wave 3 评审回归: B1/B2/I1/I2/Minor]');
+  {
+    // B1: continuation 429 must never write pollBackoffScope='auto' nor increment failCount
+    resetState({
+      feedMode: 'all',
+      allFeedContinuation: { active: true, id: 'b1-cont-429', cursor: 'b1-cursor', retryAttempts: 0, retryAt: '' }
+    });
+    fetchImpl = async () => new Response('{}', { status: 429, headers: { 'Retry-After': '60' } });
+    await onAlarmHandler({ name: 'aihot-all-continuation' });
+    await waitFor(() => Boolean(storageData.allFeedContinuation?.retryAt), 100);
+    assert(
+      storageData.pollBackoffScope !== 'auto' &&
+      storageData.failCount === 0,
+      'B1: 续拉遇 429 不写入 pollBackoffScope=auto 且不递增 failCount'
+    );
+
+    // B2: pollForUpdates page-2 partialItems must not persist as selected:true if user switched all->selected mid-flight
+    resetState({ feedMode: 'all' });
+    let releasePage2Fail;
+    let page2Started = false;
+    fetchImpl = async (url) => {
+      const parsed = new URL(url);
+      if (parsed.searchParams.get('mode') === 'selected') {
+        return { ok: true, status: 200, headers: new Headers(), json: async () => v1Page([v1Item({ id: 'b2-selected-real', selected: true })]) };
+      }
+      if (parsed.searchParams.get('cursor') === 'b2-p2') {
+        page2Started = true;
+        return new Promise(resolve => {
+          releasePage2Fail = () => resolve(new Response('{}', { status: 503 }));
+        });
+      }
+      return {
+        ok: true,
+        status: 200,
+        headers: new Headers(),
+        json: async () => v1Page([v1Item({ id: 'b2-all-nonselected', selected: false })], { hasMore: true, nextCursor: 'b2-p2' })
+      };
+    };
+    const b2Alarm = onAlarmHandler({ name: 'aihot-poll' });
+    assert(await waitFor(() => page2Started), 'B2: all 自动轮询已进入第 2 页等待');
+    const b2Switch = await sendMessage({ type: 'feedModeChanged', feedMode: 'selected' });
+    releasePage2Fail();
+    await b2Alarm;
+    const pollutedItem = storageData.history.find(item => item.id === 'b2-all-nonselected');
+    assert(
+      b2Switch.ok === true &&
+      storageData.feedMode === 'selected' &&
+      !pollutedItem &&
+      storageData.failCount === 0 &&
+      storageData.pollBackoffScope !== 'auto',
+      'B2 + Minor 12: all 自动轮询中途切至 selected 后，第 2 页失败的 partialItems 不落盘也不污染精选，且过时非限流失败不递增 failCount 或写 auto 退避'
+    );
+
+    // I1: /selected/changes preserves per-id order (remove->upsert stays selected:true, upsert->remove ends selected:false)
+    resetState({
+      feedMode: 'selected',
+      lastItemsPollAt: new Date().toISOString(),
+      lastItemsPollMode: 'selected',
+      lastItemsPollAtByMode: { selected: new Date().toISOString() },
+      selectedChangesCursor: 'ax1-order-start',
+      history: [{
+        id: 'i1-reselected',
+        title: '旧精选',
+        url: 'https://example.com/i1-reselected',
+        permalink: 'https://aihot.news/items/i1-reselected',
+        time: new Date().toISOString(),
+        discoveredAt: new Date().toISOString(),
+        selected: true
+      }]
+    });
+    fetchImpl = async () => ({
+      ok: true,
+      status: 200,
+      headers: new Headers(),
+      json: async () => ({
+        schemaVersion: 1,
+        nextCursor: 'ax1-order-end',
+        hasMore: false,
+        changes: [
+          { op: 'remove', id: 'i1-reselected' },
+          { op: 'upsert', item: v1Item({ id: 'i1-reselected', title: '重新入选', selected: true, links: { original: 'https://example.com/i1-reselected', aihot: 'https://aihot.news/items/i1-reselected' } }) },
+          { op: 'upsert', item: v1Item({ id: 'i1-unselected', title: '随后撤选', selected: true, links: { original: 'https://example.com/i1-unselected', aihot: 'https://aihot.news/items/i1-unselected' } }) },
+          { op: 'remove', id: 'i1-unselected' }
+        ]
+      })
+    });
+    await sendMessage({ type: 'pollNow' });
+    assert(
+      storageData.history.find(item => item.id === 'i1-reselected')?.selected === true &&
+      storageData.history.find(item => item.id === 'i1-reselected')?.title === '重新入选' &&
+      !storageData.history.some(item => item.id === 'i1-unselected' && item.selected === true),
+      'I1: selected/changes 同批次按事件先后归并（remove->upsert 保持精选，upsert->remove 撤选）'
+    );
+
+    // Minor 1: empty 200 /selected/changes short-circuits without incrementing historyRevision or wiping lastItems
+    const keptLastItems = [{ id: 'keep-last', url: 'https://example.com/keep-last', title: '保留末条' }];
+    resetState({
+      feedMode: 'selected',
+      historyRevision: 42,
+      lastItems: keptLastItems,
+      lastItemsPollAt: new Date().toISOString(),
+      lastItemsPollMode: 'selected',
+      lastItemsPollAtByMode: { selected: new Date().toISOString() },
+      selectedChangesCursor: 'ax1-empty-start',
+      history: [{ id: 'h-keep', url: 'https://example.com/h-keep', time: new Date().toISOString(), discoveredAt: new Date().toISOString(), selected: true }]
+    });
+    fetchImpl = async () => ({
+      ok: true,
+      status: 200,
+      headers: new Headers({ ETag: 'W/"empty-changes"' }),
+      json: async () => ({ schemaVersion: 1, nextCursor: 'ax1-empty-next', hasMore: false, changes: [] })
+    });
+    await onAlarmHandler({ name: 'aihot-poll' });
+    assert(
+      storageData.selectedChangesCursor === 'ax1-empty-next' &&
+      storageData.historyRevision === 42 &&
+      storageData.lastItems === keptLastItems,
+      'Minor 1: selected/changes 200 空变更短路，不递增 historyRevision 且不覆写 lastItems'
+    );
+
+    // I2: resetAndPoll('selected') with stale cursor refreshes via /selected/snapshot BEFORE /api/v1/items
+    resetState({
+      feedMode: 'all',
+      selectedChangesCursor: 'ax1-stale-old-cursor'
+    });
+    const switchCallOrder = [];
+    fetchImpl = async (url) => {
+      switchCallOrder.push(new URL(url).pathname);
+      if (url.includes('/api/v1/selected/snapshot')) {
+        return { ok: true, status: 200, headers: new Headers(), json: async () => ({ schemaVersion: 1, cursor: 'ax1-fresh-switch-cursor', items: [] }) };
+      }
+      return {
+        ok: true,
+        status: 200,
+        headers: new Headers(),
+        json: async () => ({ schemaVersion: 1, notice: { type: 'info', message: 'API v2 notice object' }, ...v1Page([v1Item({ id: 'i2-fresh-selected', selected: true })]) })
+      };
+    };
+    const i2Res = await sendMessage({ type: 'feedModeChanged', feedMode: 'selected' });
+    assert(
+      i2Res.ok === true &&
+      switchCallOrder[0] === '/api/v1/selected/snapshot' &&
+      switchCallOrder[1] === '/api/v1/items' &&
+      storageData.selectedChangesCursor === 'ax1-fresh-switch-cursor',
+      'I2 + Minor 2: 切回 selected 先于 /items 刷新陈旧 selectedChangesCursor，并兼容对象格式 notice'
+    );
+  }
+
+  console.log('\n[Wave 4 评审修复回归: Critical #1-#3, Important #4-#8, Minor #11]');
+  {
+    // Critical #1 + Minor #11: resetAndPoll('selected') with existing cursor bypasses ETag, does NOT advance cursor on truncation, and invalidates same-mode lastItemsPollAtByMode
+    const selectedUrl = 'https://aihot.news/api/v1/items?mode=selected&window=7d&limit=100';
+    const recentPollAt = new Date().toISOString();
+    resetState({
+      feedMode: 'selected',
+      selectedChangesCursor: 'ax1-old-cursor',
+      apiFingerprintEtags: { [selectedUrl]: 'W/"stale-sel-etag"' },
+      apiFreshUntilByUrl: { [selectedUrl]: Date.now() + 300000 },
+      lastItemsPollAt: recentPollAt,
+      lastItemsPollMode: 'selected',
+      lastItemsPollAtByMode: { selected: recentPollAt }
+    });
+    let switchSentInm = false;
+    let truncPage = 0;
+    fetchImpl = async (url, options = {}) => {
+      if (url.includes('/api/v1/selected/snapshot')) {
+        return { ok: true, status: 200, headers: new Headers(), json: async () => ({ schemaVersion: 1, cursor: 'ax1-preseeded-should-not-commit', items: [] }) };
+      }
+      if (options.headers?.['If-None-Match']) switchSentInm = true;
+      truncPage++;
+      return {
+        ok: true,
+        status: 200,
+        headers: new Headers({ ETag: `W/"trunc-p${truncPage}"`, 'Cache-Control': 'public, max-age=300' }),
+        json: async () => ({
+          schemaVersion: 1,
+          ...v1Page(
+            [v1Item({ id: `sel-trunc-${truncPage}`, selected: true, links: { original: `https://example.com/st-${truncPage}`, aihot: `https://aihot.news/items/st-${truncPage}` } })],
+            { hasMore: true, nextCursor: `sel-trunc-next-${truncPage}` }
+          )
+        })
+      };
+    };
+    const truncSwitchRes = await sendMessage({ type: 'feedModeChanged', feedMode: 'selected' });
+    assert(
+      truncSwitchRes.ok === true &&
+      !switchSentInm &&
+      storageData.selectedChangesCursor === 'ax1-old-cursor' &&
+      storageData.lastItemsPollAtByMode?.selected === '',
+      'Critical #1: resetAndPoll(selected) 预播种后绕过 ETag，且分页截断时不推进 selectedChangesCursor 并清空同模式水位'
+    );
+
+    // Minor #11 follow-up: next poll sees lastItemsPollAtByMode.selected === '' despite lastItemsPollMode === 'selected', so safetyPollDue is true and bypasses freshUntil/ETag
+    let followUpBypassed = false;
+    fetchImpl = async (url, options = {}) => {
+      if (url.includes('/api/v1/selected/snapshot')) {
+        return { ok: true, status: 200, headers: new Headers(), json: async () => ({ schemaVersion: 1, cursor: 'ax1-recovered-cursor', items: [] }) };
+      }
+      if (url.includes('/api/v1/items') && !options.headers?.['If-None-Match']) followUpBypassed = true;
+      return {
+        ok: true,
+        status: 200,
+        headers: new Headers({ ETag: 'W/"recovered-etag"' }),
+        json: async () => ({ schemaVersion: 1, ...v1Page([v1Item({ id: 'sel-recovered', selected: true })]) })
+      };
+    };
+    await sendMessage({ type: 'pollNow' });
+    assert(
+      followUpBypassed && storageData.selectedChangesCursor === 'ax1-recovered-cursor',
+      'Minor #11: 同模式截断置空 lastItemsPollAtByMode 后，下次轮询不被 lastItemsPollMode 遮蔽，立即绕过缓存完成补拉'
+    );
+
+    // Critical #1 (409 rebuild truncated): manualPoll must NOT commit rebuildSnapshotCursor when /items truncates
+    resetState({
+      feedMode: 'selected',
+      selectedChangesCursor: 'ax1-409-old',
+      lastItemsPollAt: recentPollAt,
+      lastItemsPollMode: 'selected',
+      lastItemsPollAtByMode: { selected: recentPollAt }
+    });
+    let rebuildPage = 0;
+    fetchImpl = async (url) => {
+      if (url.includes('/api/v1/selected/changes')) {
+        return new Response(JSON.stringify({ status: 409, code: 'snapshot_required' }), { status: 409 });
+      }
+      if (url.includes('/api/v1/selected/snapshot')) {
+        return { ok: true, status: 200, headers: new Headers(), json: async () => ({ schemaVersion: 1, cursor: 'ax1-409-new-must-not-save', items: [] }) };
+      }
+      rebuildPage++;
+      return {
+        ok: true,
+        status: 200,
+        headers: new Headers({ 'Cache-Control': 'public, max-age=300' }),
+        json: async () => ({
+          schemaVersion: 1,
+          ...v1Page(
+            [v1Item({ id: `rb-${rebuildPage}`, selected: true, links: { original: `https://example.com/rb-${rebuildPage}`, aihot: `https://aihot.news/items/rb-${rebuildPage}` } })],
+            { hasMore: true, nextCursor: `rb-next-${rebuildPage}` }
+          )
+        })
+      };
+    };
+    await sendMessage({ type: 'pollNow' });
+    assert(
+      storageData.selectedChangesCursor === '' &&
+      !storageData.apiFreshUntilByUrl?.[selectedUrl],
+      'Critical #1 + Important #5: 409 重建分页截断时不推进 selectedChangesCursor，且不写入 freshUntil'
+    );
+
+    // Critical #2: restoreStaleSourceSwitch allocates strictly greater historyRevision and restores pollBackoffStatus
+    resetState({
+      feedMode: 'all',
+      historyRevision: 10,
+      pollBackoffStatus: 566,
+      pollBackoffScope: 'auto',
+      history: [{
+        id: 'orig-all-item',
+        title: '旧全量',
+        url: 'https://example.com/orig-all',
+        permalink: 'https://aihot.news/items/orig-all',
+        time: new Date().toISOString(),
+        discoveredAt: new Date().toISOString(),
+        selected: false
+      }]
+    });
+    let firstWriteRevision = null;
+    let rollbackWriteRevision = null;
+    let secondSwitchPromise = null;
+    let injectedStale = false;
+    fetchImpl = async (url) => {
+      const mode = new URL(url).searchParams.get('mode');
+      return {
+        ok: true,
+        status: 200,
+        headers: new Headers(),
+        json: async () => v1Page([v1Item({ id: `switch-${mode}-item`, selected: mode === 'selected' })])
+      };
+    };
+    storageSetImpl = async (values) => {
+      if (!injectedStale && values.feedMode === 'selected' && Number.isInteger(values.historyRevision)) {
+        injectedStale = true;
+        firstWriteRevision = values.historyRevision;
+        Object.assign(storageData, values);
+        // Trigger a newer source switch while first switch's persistCanonicalState is finishing.
+        secondSwitchPromise = sendMessage({ type: 'feedModeChanged', feedMode: 'all' });
+        return;
+      }
+      if (injectedStale && rollbackWriteRevision === null && values.feedMode === 'all' && Number.isInteger(values.historyRevision)) {
+        rollbackWriteRevision = values.historyRevision;
+      }
+      Object.assign(storageData, values);
+    };
+    const staleSwitchRes = await sendMessage({ type: 'feedModeChanged', feedMode: 'selected' });
+    if (secondSwitchPromise) await secondSwitchPromise;
+    storageSetImpl = null;
+    assert(
+      staleSwitchRes.ok === false &&
+      staleSwitchRes.stale === true &&
+      Number.isInteger(firstWriteRevision) &&
+      Number.isInteger(rollbackWriteRevision) &&
+      rollbackWriteRevision > firstWriteRevision,
+      `Critical #2: 过时切源回滚生成严格递增的新 historyRevision（${rollbackWriteRevision} > ${firstWriteRevision}）`
+    );
+
+    // Also explicitly verify pollBackoffStatus restoration on stale rollback before any second switch commits
+    resetState({
+      feedMode: 'all',
+      historyRevision: 20,
+      pollBackoffStatus: 566,
+      pollBackoffScope: 'auto',
+      history: [{ id: 'keep-backoff-status', url: 'https://example.com/kbs', time: new Date().toISOString(), discoveredAt: new Date().toISOString() }]
+    });
+    let restoredBackoffStatus = null;
+    let releaseSecondFetch;
+    let secondSwitchP = null;
+    let staleTriggered = false;
+    fetchImpl = async (url) => {
+      const mode = new URL(url).searchParams.get('mode');
+      if (mode === 'all') {
+        await new Promise(resolve => { releaseSecondFetch = resolve; });
+      }
+      return { ok: true, status: 200, headers: new Headers(), json: async () => v1Page([v1Item({ id: `bs-${mode}` })]) };
+    };
+    storageSetImpl = async (values) => {
+      if (!staleTriggered && values.feedMode === 'selected') {
+        staleTriggered = true;
+        Object.assign(storageData, values);
+        secondSwitchP = sendMessage({ type: 'feedModeChanged', feedMode: 'all' });
+        return;
+      }
+      if (staleTriggered && restoredBackoffStatus === null && Object.prototype.hasOwnProperty.call(values, 'pollBackoffStatus')) {
+        restoredBackoffStatus = values.pollBackoffStatus;
+      }
+      Object.assign(storageData, values);
+    };
+    await sendMessage({ type: 'feedModeChanged', feedMode: 'selected' });
+    if (releaseSecondFetch) releaseSecondFetch();
+    if (secondSwitchP) await secondSwitchP;
+    storageSetImpl = null;
+    assert(restoredBackoffStatus === 566, 'Critical #2: 过时切源回滚完整恢复 pollBackoffStatus');
+
+    // Critical #3: storage.onChanged preserves history caches when historyRevision matches, invalidates on mismatch/missing
+    resetState({
+      feedMode: 'all',
+      historyRevision: 50,
+      readIds: Array.from({ length: 105 }, (_, i) => `old-read-${i}`)
+    });
+    fetchImpl = async () => ({
+      ok: true,
+      status: 200,
+      headers: new Headers(),
+      json: async () => v1Page([
+        v1Item({ id: 'cache-keep-1', links: { original: 'https://example.com/ck1', aihot: 'https://aihot.news/items/ck1' } })
+      ])
+    });
+    await sendMessage({ type: 'pollNow' });
+    const revAfterPersist = storageData.historyRevision;
+    // Dispatch real chrome.storage.onChanged with matching historyRevision (simulating Chrome async echo after SW set)
+    onStorageChangedHandler({
+      history: { newValue: storageData.history },
+      historyRevision: { newValue: revAfterPersist }
+    }, 'local');
+    await new Promise(resolve => setTimeout(resolve, 10));
+
+    const origGetForCache = chrome.storage.local.get;
+    let historyReadsOnSameRev = 0;
+    chrome.storage.local.get = (keys) => {
+      if (keys === 'history') historyReadsOnSameRev++;
+      return origGetForCache(keys);
+    };
+    await sendMessage({ type: 'markItemsRead', ids: ['cache-keep-1'] });
+    // Also trigger an incremental poll to verify cachedHistoryIds (loadKnownHistoryIds) hits cache on same revision
+    await sendMessage({ type: 'pollNow' });
+    chrome.storage.local.get = origGetForCache;
+    assert(historyReadsOnSameRev === 0, 'Critical #3: 同 historyRevision 的 storage.onChanged 不清空后台 history 缓存（aliases 与 ids 均零读盘）');
+
+    // Dispatch storage.onChanged with mismatched historyRevision -> must invalidate cache
+    const nextRevAfterPoll = storageData.historyRevision;
+    storageData.historyRevision = nextRevAfterPoll + 1;
+    onStorageChangedHandler({
+      history: { newValue: storageData.history },
+      historyRevision: { newValue: nextRevAfterPoll + 1 }
+    }, 'local');
+    await new Promise(resolve => setTimeout(resolve, 10));
+    let historyReadsOnDiffRev = 0;
+    chrome.storage.local.get = (keys) => {
+      if (keys === 'history') historyReadsOnDiffRev++;
+      return origGetForCache(keys);
+    };
+    await sendMessage({ type: 'markItemsRead', ids: ['cache-keep-2'] });
+    chrome.storage.local.get = origGetForCache;
+    assert(historyReadsOnDiffRev === 1, 'Critical #3: 异 historyRevision 的 storage.onChanged 正确失效后台缓存并重新读盘');
+
+    // Dispatch storage.onChanged without historyRevision -> must invalidate cache
+    onStorageChangedHandler({
+      history: { newValue: storageData.history }
+    }, 'local');
+    await new Promise(resolve => setTimeout(resolve, 10));
+    let historyReadsOnMissingRev = 0;
+    chrome.storage.local.get = (keys) => {
+      if (keys === 'history') historyReadsOnMissingRev++;
+      return origGetForCache(keys);
+    };
+    await sendMessage({ type: 'markItemsRead', ids: ['cache-keep-3'] });
+    chrome.storage.local.get = origGetForCache;
+    assert(historyReadsOnMissingRev === 1, 'Critical #3: 缺失 historyRevision 的 storage.onChanged 正确失效后台缓存');
+
+    // Important #4: updateBadge() coalesces burst calls arriving while a badge run is mid-flight
+    resetState({ feedMode: 'selected', history: [] });
+    let badgeRunCount = 0;
+    let releaseFirstBadge;
+    let firstBadgeEntered = false;
+    badgeTextImpl = () => {
+      badgeRunCount++;
+      if (badgeRunCount === 1) {
+        firstBadgeEntered = true;
+        return new Promise(resolve => { releaseFirstBadge = resolve; });
+      }
+      return Promise.resolve();
+    };
+    onStorageChangedHandler({ readIds: { newValue: ['b1'] } }, 'local');
+    assert(await waitFor(() => firstBadgeEntered), 'Important #4: 首个 updateBadge 已进入运行态');
+    // Fire 5 concurrent badge triggers while run #1 is mid-flight
+    for (let i = 0; i < 5; i++) {
+      onStorageChangedHandler({ readIds: { newValue: [`b-${i}`] } }, 'local');
+    }
+    await new Promise(resolve => setTimeout(resolve, 10));
+    releaseFirstBadge();
+    await waitFor(() => badgeRunCount >= 2, 50);
+    await new Promise(resolve => setTimeout(resolve, 20));
+    badgeTextImpl = null;
+    assert(badgeRunCount === 2, `Important #4: updateBadge 运行中突发 5 次调用合批为 1 次尾部刷新（总执行 ${badgeRunCount} 次，非 6 次）`);
+
+    // Important #5: freshUntil short-circuit updates lastCheck only, preserving failCount and auto backoff
+    const futureAutoBackoff = new Date(Date.now() + 10 * 60 * 1000).toISOString();
+    const oldCheck = new Date(Date.now() - 60 * 1000).toISOString();
+    resetState({
+      feedMode: 'selected',
+      lastCheck: oldCheck,
+      failCount: 2,
+      pollBackoffScope: 'auto',
+      nextAllowedPollAt: futureAutoBackoff,
+      lastItemsPollAt: recentPollAt,
+      lastItemsPollMode: 'selected',
+      lastItemsPollAtByMode: { selected: recentPollAt },
+      apiFreshUntilByUrl: { [selectedUrl]: Date.now() + 120000 }
+    });
+    let shortCircuitFetches = 0;
+    fetchImpl = async () => { shortCircuitFetches++; return { ok: true, json: async () => v1Page([]) }; };
+    const freshRes = await sendMessage({ type: 'pollNow' });
+    assert(
+      freshRes.ok === true &&
+      shortCircuitFetches === 0 &&
+      storageData.lastCheck !== oldCheck &&
+      storageData.failCount === 2 &&
+      storageData.pollBackoffScope === 'auto' &&
+      storageData.nextAllowedPollAt === futureAutoBackoff,
+      'Important #5: 命中本地 freshUntil 短路未发网时仅更新 lastCheck，不清空 failCount 与 auto 退避状态'
+    );
+
+    // Important #6: fetchSelectedChanges throws on page-0 repeated cursor and does not commit ETag
+    resetState({
+      feedMode: 'selected',
+      selectedChangesCursor: 'ax1-dup-cursor',
+      lastItemsPollAt: recentPollAt,
+      lastItemsPollMode: 'selected',
+      lastItemsPollAtByMode: { selected: recentPollAt }
+    });
+    fetchImpl = async () => ({
+      ok: true,
+      status: 200,
+      headers: new Headers({ ETag: 'W/"dup-cursor-must-not-save"' }),
+      json: async () => ({
+        schemaVersion: 1,
+        nextCursor: 'ax1-dup-cursor',
+        hasMore: true,
+        changes: []
+      })
+    });
+    const dupCursorReply = await sendMessage({ type: 'pollNow' });
+    const changesUrlForDup = 'https://aihot.news/api/v1/selected/changes?cursor=ax1-dup-cursor&limit=100';
+    assert(
+      dupCursorReply.ok === false &&
+      /Repeated selected changes cursor/.test(dupCursorReply.error || '') &&
+      !storageData.apiFingerprintEtags?.[changesUrlForDup],
+      'Important #6: fetchSelectedChanges 首页返回重复游标且 hasMore=true 时抛错并不提交 ETag'
+    );
+
+    // Important #8: handleInstalled initial fetch failure keeps 0.1 min quick retry delay
+    resetState({ feedMode: 'all', interval: 20 });
+    fetchImpl = async () => Promise.reject(new Error('network down during install'));
+    await onInstalledHandler({ reason: 'install' });
+    const failedInstallAlarm = alarmCreateCalls.find(c => c.name === 'aihot-poll');
+    assert(
+      failedInstallAlarm?.info?.delayInMinutes === 0.1 &&
+      failedInstallAlarm?.info?.periodInMinutes === 20,
+      'Important #8: 首装拉取失败时保留 0.1 分钟快速重试延迟，而非等待完整 interval'
+    );
+
+    // Concurrency: in-flight 567 landing after active 2-min 429 ('all') must NOT shorten manual cooldown below 2 min
+    resetState({ feedMode: 'selected' });
+    let release567Switch;
+    let switch567Started = false;
+    fetchImpl = async () => new Promise(resolve => {
+      switch567Started = true;
+      release567Switch = () => resolve(new Response('WAF 567', { status: 567 }));
+    });
+    const inFlight567 = sendMessage({ type: 'feedModeChanged', feedMode: 'all' });
+    await waitFor(() => switch567Started, 50);
+    const active429Start = Date.now();
+    fetchImpl = async () => new Response('{}', { status: 429, headers: { 'Retry-After': '120' } });
+    await sendMessage({ type: 'pollNow' });
+    const active429UntilMs = new Date(storageData.nextAllowedPollAt).getTime();
+    assert(active429UntilMs >= active429Start + 118000, '先落地的 2 分钟 429 设定基线锁');
+    release567Switch();
+    await inFlight567;
+    assert(
+      new Date(storageData.manualBackoffUntil).getTime() >= active429UntilMs &&
+      new Date(storageData.nextAllowedPollAt).getTime() >= active429Start + 59 * 60000,
+      '2 分钟 429 在途叠加 567 不缩短原有手动锁定时间，同时延长自动轮询冷却至 60 分钟'
+    );
+
+    // Concurrency: active 60-min 567 (auto, expired manualBackoffUntil) + manual probe hitting 2-min 429 keeps 60m auto pause & locks manual ONLY for 2m with status=0
+    const wafPauseUntil = new Date(Date.now() + 55 * 60000).toISOString();
+    resetState({
+      feedMode: 'selected',
+      pollBackoffScope: 'auto',
+      pollBackoffStatus: 567,
+      nextAllowedPollAt: wafPauseUntil,
+      manualBackoffUntil: new Date(Date.now() - 1000).toISOString()
+    });
+    const probe429Before = Date.now();
+    fetchImpl = async () => new Response('{}', { status: 429, headers: { 'Retry-After': '120' } });
+    const probe429Reply = await sendMessage({ type: 'pollNow' });
+    const probeManualUntilMs = new Date(storageData.manualBackoffUntil || 0).getTime();
+    assert(
+      probe429Reply.ok === false &&
+      probe429Reply.status === 429 &&
+      storageData.nextAllowedPollAt === wafPauseUntil &&
+      storageData.pollBackoffScope === 'auto' &&
+      storageData.pollBackoffStatus === 0 &&
+      probeManualUntilMs >= probe429Before + 118000 &&
+      probeManualUntilMs <= probe429Before + 180000 &&
+      probe429Reply.nextAllowedPollAt === storageData.manualBackoffUntil,
+      '60 分钟 567 自动暂停期手动破冰撞 2 分钟 429 时，保留 60 分钟自动暂停并仅锁定手动 2 分钟且清零 567 状态'
+    );
+
+    // onInstalled update preserves existing lastCheck and upgrades legacy interval: 2 -> 5
+    const preservedCheckIso = '2026-12-09T10:00:00.000Z';
+    resetState({ feedMode: 'all', interval: 2, lastCheck: preservedCheckIso });
+    await onInstalledHandler({ reason: 'update' });
+    const upgradedAlarm = alarmCreateCalls.find(c => c.name === 'aihot-poll');
+    assert(
+      storageData.lastCheck === preservedCheckIso &&
+      upgradedAlarm?.info?.periodInMinutes === 5,
+      '扩展更新或重载保留已有 lastCheck 不被覆写，并将旧 2 分钟检查频率升级为 5 分钟'
+    );
+
+    // all-mode continuation failure sets allFullScanCooldownUntil and next auto poll runs incremental page-1 catch-up (1 fetch, NOT 20 pages)
+    const knownExistingTime = new Date(Date.now() - 60 * 60 * 1000).toISOString();
+    const makeKnownHistory = (prefix, count = 10) => Array.from({ length: count }, (_, idx) => ({
+      id: `${prefix}-${idx + 1}`,
+      title: `已有条目 ${idx + 1}`,
+      url: `https://example.com/${prefix}-${idx + 1}`,
+      time: knownExistingTime,
+      discoveredAt: knownExistingTime
+    }));
+    const makeKnownV1Items = (prefix, count = 10) => Array.from({ length: count }, (_, idx) => v1Item({
+      id: `${prefix}-${idx + 1}`
+    }));
+    resetState({
+      feedMode: 'all',
+      history: makeKnownHistory('known-all'),
+      historyRevision: 101,
+      lastItemsPollAt: '',
+      lastItemsPollAtByMode: {},
+      allFeedContinuation: { active: true, id: 'cont-fail-cooldown', cursor: 'c-fail', retryAttempts: 0, retryAt: '' }
+    });
+    fetchImpl = async () => new Response('{}', { status: 500 });
+    await onAlarmHandler({ name: 'aihot-all-continuation' });
+    await waitFor(() => storageData.allFeedContinuation?.active === false, 100);
+    assert(
+      storageData.failCount === 0 &&
+      Boolean(storageData.allFullScanCooldownUntil) &&
+      new Date(storageData.allFullScanCooldownUntil).getTime() > Date.now() + 25 * 60000,
+      'all 续拉普通失败写入 30 分钟全量补拉冷却且不递增 failCount'
+    );
+    let cooldownCatchupPages = 0;
+    fetchImpl = async (url) => {
+      cooldownCatchupPages++;
+      return {
+        ok: true,
+        status: 200,
+        json: async () => v1Page([
+          v1Item({ id: 'fresh-during-cooldown' }),
+          ...makeKnownV1Items('known-all')
+        ], { hasMore: true, nextCursor: 'should-not-follow-during-cooldown' })
+      };
+    };
+    await onAlarmHandler({ name: 'aihot-poll' });
+    assert(
+      cooldownCatchupPages === 1 &&
+      storageData.history.some(item => item.id === 'fresh-during-cooldown') &&
+      Boolean(storageData.allFullScanCooldownUntil),
+      '全量补拉冷却期内自动轮询退化为第 1 页增量早停，不重翻 20 页且正常接收最新条目'
+    );
+
+    // Active unexpired continuation with populated history also avoids duplicate 20-page scan on aihot-poll
+    resetState({
+      feedMode: 'all',
+      history: makeKnownHistory('known-active'),
+      historyRevision: 201,
+      lastItemsPollAt: '',
+      lastItemsPollAtByMode: {},
+      allFeedContinuation: {
+        active: true,
+        id: 'cont-active-populated',
+        cursor: 'c-active',
+        retryAttempts: 0,
+        retryAt: '',
+        expiresAt: new Date(Date.now() + 10 * 60000).toISOString()
+      }
+    });
+    let activeContPollPages = 0;
+    fetchImpl = async () => {
+      activeContPollPages++;
+      return {
+        ok: true,
+        status: 200,
+        json: async () => v1Page([
+          v1Item({ id: 'fresh-while-cont-active' }),
+          ...makeKnownV1Items('known-active')
+        ], { hasMore: true, nextCursor: 'page-2-ignored' })
+      };
+    };
+    await onAlarmHandler({ name: 'aihot-poll' });
+    assert(
+      activeContPollPages === 1 &&
+      storageData.history.some(item => item.id === 'fresh-while-cont-active') &&
+      storageData.allFeedContinuation?.active === true &&
+      storageData.allFeedContinuation?.cursor === 'c-active',
+      '存在未过期活动续拉且本地已有历史时，aihot-poll 仅在第 1 页增量早停而不发起重复 20 页全量补拉'
+    );
+
+    // Important #1: executeFeedPoll all 20-page safety poll failing on page 2 sets allFullScanCooldownUntil so next poll catches up on page 1
+    resetState({
+      feedMode: 'all',
+      history: makeKnownHistory('known-safety'),
+      historyRevision: 301,
+      lastItemsPollAt: '',
+      lastItemsPollAtByMode: {}
+    });
+    fetchImpl = async (url) => {
+      if (new URL(url).searchParams.get('cursor') === 'safety-p2') {
+        throw new Error('Multi-page fetch budget (30000ms) exceeded');
+      }
+      return {
+        ok: true,
+        status: 200,
+        json: async () => v1Page([v1Item({ id: 'safety-p1-partial' })], { hasMore: true, nextCursor: 'safety-p2' })
+      };
+    };
+    await onAlarmHandler({ name: 'aihot-poll' });
+    assert(
+      Boolean(storageData.allFullScanCooldownUntil) &&
+      new Date(storageData.allFullScanCooldownUntil).getTime() > Date.now() + 25 * 60000,
+      'Important #1: all 20 页安全补拉在 executeFeedPoll 第 2 页超时失败时写入 30 分钟全量冷却'
+    );
+    let afterBudgetPages = 0;
+    fetchImpl = async () => {
+      afterBudgetPages++;
+      return {
+        ok: true,
+        status: 200,
+        json: async () => v1Page([
+          v1Item({ id: 'fresh-after-budget' }),
+          ...makeKnownV1Items('known-safety')
+        ], { hasMore: true, nextCursor: 'should-not-follow' })
+      };
+    };
+    await onAlarmHandler({ name: 'aihot-poll' });
+    assert(
+      afterBudgetPages === 1 &&
+      storageData.history.some(item => item.id === 'fresh-after-budget'),
+      'Important #1: 超时冷却期内后续自动轮询退化为第 1 页增量早停，不重翻 20 页'
+    );
+
+    // Important #1b: expired continuation cleanup sets allFullScanCooldownUntil
+    resetState({
+      feedMode: 'all',
+      allFeedContinuation: {
+        active: true,
+        id: 'cont-expired-cooldown',
+        cursor: 'c-exp',
+        retryAttempts: 0,
+        retryAt: '',
+        expiresAt: new Date(Date.now() - 60000).toISOString()
+      }
+    });
+    let expiredCleanupFetched = false;
+    fetchImpl = async () => {
+      expiredCleanupFetched = true;
+      return { ok: true, json: async () => v1Page([]) };
+    };
+    await onAlarmHandler({ name: 'aihot-all-continuation' });
+    assert(
+      !expiredCleanupFetched &&
+      storageData.allFeedContinuation?.active === false &&
+      Boolean(storageData.allFullScanCooldownUntil),
+      'Important #1: 续拉超过 15 分钟 TTL 被清理时同时写入 30 分钟全量冷却，防止立刻重开 20 页扫描'
+    );
+
+    // Important #2: aihot-all-continuation respects active 429 backoff (defers alarm) and active 567 WAF backoff (settles + cooldown) without fetching
+    const future429Ms = Date.now() + 120_000;
+    resetState({
+      feedMode: 'all',
+      nextAllowedPollAt: new Date(future429Ms).toISOString(),
+      pollBackoffScope: 'all',
+      pollBackoffStatus: 0,
+      allFeedContinuation: {
+        active: true,
+        id: 'cont-defer-429',
+        cursor: 'c-429',
+        retryAttempts: 0,
+        retryAt: '',
+        expiresAt: new Date(Date.now() + 15 * 60000).toISOString()
+      }
+    });
+    let cont429Fetched = false;
+    fetchImpl = async () => {
+      cont429Fetched = true;
+      return { ok: true, json: async () => v1Page([]) };
+    };
+    await onAlarmHandler({ name: 'aihot-all-continuation' });
+    const deferredContAlarm = alarmCreateCalls.find(c => c.name === 'aihot-all-continuation');
+    assert(
+      !cont429Fetched &&
+      storageData.allFeedContinuation?.active === true &&
+      Number(deferredContAlarm?.info?.when || 0) >= future429Ms + 1000,
+      'Important #2: aihot-all-continuation 在活跃 429 冷却期内不发网并顺延闹钟至退避结束后'
+    );
+
+    resetState({
+      feedMode: 'all',
+      nextAllowedPollAt: new Date(Date.now() + 50 * 60000).toISOString(),
+      pollBackoffScope: 'auto',
+      pollBackoffStatus: 567,
+      manualBackoffUntil: new Date(Date.now() + 30_000).toISOString(),
+      allFeedContinuation: {
+        active: true,
+        id: 'cont-waf-567-pause',
+        cursor: 'c-567-pause',
+        retryAttempts: 0,
+        retryAt: '',
+        expiresAt: new Date(Date.now() + 15 * 60000).toISOString()
+      }
+    });
+    let contWafFetched = false;
+    fetchImpl = async () => {
+      contWafFetched = true;
+      return { ok: true, json: async () => v1Page([]) };
+    };
+    await onAlarmHandler({ name: 'aihot-all-continuation' });
+    assert(
+      !contWafFetched &&
+      storageData.allFeedContinuation?.active === false &&
+      Boolean(storageData.allFullScanCooldownUntil),
+      'Important #2: aihot-all-continuation 在 567 WAF 封禁期内不发网并收敛清理续拉与设置全量冷却'
+    );
+
+    // Important #3: 409 snapshot_required followed by transient 503 on /selected/snapshot still forces unconditional 7d rebuild
+    const selectedRebuildUrl = 'https://aihot.news/api/v1/items?mode=selected&window=7d&limit=100';
+    const recentSelectedPollAt = new Date().toISOString();
+    resetState({
+      feedMode: 'selected',
+      history: makeKnownHistory('sel-409-known'),
+      historyRevision: 401,
+      selectedChangesCursor: 'ax1-stale-409',
+      lastItemsPollAt: recentSelectedPollAt,
+      lastItemsPollMode: 'selected',
+      lastItemsPollAtByMode: { selected: recentSelectedPollAt },
+      apiFingerprintEtags: { [selectedRebuildUrl]: 'W/"must-bypass-etag-on-409"' }
+    });
+    let sawIfNoneMatchOn409Rebuild = false;
+    let rebuildPagesOn409 = 0;
+    fetchImpl = async (url, options = {}) => {
+      if (url.includes('/api/v1/selected/changes')) {
+        return new Response(JSON.stringify({ status: 409, code: 'snapshot_required' }), { status: 409 });
+      }
+      if (url.includes('/api/v1/selected/snapshot')) {
+        return new Response('{}', { status: 503 });
+      }
+      if (options?.headers?.['If-None-Match'] || options?.headers?.['if-none-match']) {
+        sawIfNoneMatchOn409Rebuild = true;
+      }
+      rebuildPagesOn409++;
+      const cursor = new URL(url).searchParams.get('cursor');
+      if (!cursor) {
+        return {
+          ok: true,
+          status: 200,
+          headers: new Headers({ ETag: 'W/"rebuilt-p1"' }),
+          json: async () => v1Page(makeKnownV1Items('sel-409-known'), { hasMore: true, nextCursor: 'sel-409-p2' })
+        };
+      }
+      return {
+        ok: true,
+        status: 200,
+        json: async () => v1Page([v1Item({ id: 'sel-409-page2-item', selected: true })])
+      };
+    };
+    await sendMessage({ type: 'pollNow' });
+    assert(
+      !sawIfNoneMatchOn409Rebuild &&
+      rebuildPagesOn409 === 2 &&
+      storageData.history.some(item => item.id === 'sel-409-page2-item'),
+      'Important #3: selected/changes 返回 409 后即使 /selected/snapshot 瞬时 503，仍强制绕过 ETag 与增量早停完成全量精选重建'
+    );
+
+    // Minor #1: truncated auto all poll replaces an expired active continuation with a fresh continuation
+    resetState({
+      feedMode: 'all',
+      allFeedContinuation: {
+        active: true,
+        id: 'cont-stale-active',
+        cursor: 'c-stale',
+        retryAttempts: 0,
+        retryAt: '',
+        expiresAt: new Date(Date.now() - 120000).toISOString()
+      }
+    });
+    fetchImpl = async (url) => {
+      const cursor = new URL(url).searchParams.get('cursor');
+      const idx = cursor ? Number(cursor.replace('m1-p', '')) : 1;
+      if (cursor === 'm1-p21') {
+        return { ok: true, status: 200, json: async () => v1Page([v1Item({ id: 'm1-cont-done' })]) };
+      }
+      return {
+        ok: true,
+        status: 200,
+        json: async () => v1Page([v1Item({ id: `m1-item-${idx}` })], { hasMore: true, nextCursor: `m1-p${idx + 1}` })
+      };
+    };
+    await onAlarmHandler({ name: 'aihot-poll' });
+    assert(
+      storageData.allFeedContinuation?.id !== 'cont-stale-active' &&
+      (storageData.allFeedContinuation?.cursor === 'm1-p21' || storageData.history.some(item => item.id === 'm1-cont-done')),
+      'Minor #1: 自动 all 截断时自动替换已过期但尚未清理的旧续拉状态'
+    );
+
+    // Minor #2: onInstalled install hitting 567 records WAF backoff without bumping failCount so 6s retry skips
+    resetState({ feedMode: 'all', interval: 15 });
+    const installWafBefore = Date.now();
+    fetchImpl = async () => new Response('WAF 567', { status: 567 });
+    await onInstalledHandler({ reason: 'install' });
+    assert(
+      storageData.pollBackoffStatus === 567 &&
+      storageData.failCount === 0 &&
+      new Date(storageData.nextAllowedPollAt).getTime() >= installWafBefore + 59 * 60000,
+      'Minor #2: 首次安装遭遇 567 时立即写入 60 分钟自动退避且不递增 failCount，防止 6 秒后立刻重打 WAF'
+    );
+    let alarmFetchedAfterInstallWaf = false;
+    fetchImpl = async () => {
+      alarmFetchedAfterInstallWaf = true;
+      return { ok: true, json: async () => v1Page([]) };
+    };
+    await onAlarmHandler({ name: 'aihot-poll' });
+    assert(!alarmFetchedAfterInstallWaf, 'Minor #2: 首装 567 后 6 秒闹钟遵守退避跳过请求');
+  }
+
   console.log(`\n${'='.repeat(40)}`);
   console.log(`结果: ${passed} passed, ${failed} failed`);
   process.exit(failed > 0 ? 1 : 0);

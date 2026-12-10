@@ -27,7 +27,7 @@
   const VALID_FONT_SIZES = new Set(['small', 'medium', 'large', 'xlarge', 'xxlarge']);
   const VALID_OPEN_POSITION_MODES = new Set(['free', 'unread']);
   const DEFAULT_INTERVAL = 5;
-  const VALID_INTERVALS = [2, 5, 15, 30, 60];
+  const VALID_INTERVALS = [5, 15, 30, 60];
   const VALID_HISTORY_DAYS = [1, 2, 3, 5, 7];
 
   const DEFAULT_SYNC_CONFIG = Object.freeze({
@@ -183,19 +183,29 @@
     };
   }
 
-  function canonicalizeSettingsForHash(settings) {
-    const normalized = normalizeSyncSettings(settings);
+  const JSON_ASCII_BYTE_LENGTHS = new Uint8Array(128);
+  for (let code = 0; code < 128; code++) {
+    if (code < 0x20) {
+      JSON_ASCII_BYTE_LENGTHS[code] = (code === 0x08 || code === 0x09 || code === 0x0a || code === 0x0c || code === 0x0d) ? 2 : 6;
+    } else if (code === 0x22 || code === 0x5c) {
+      JSON_ASCII_BYTE_LENGTHS[code] = 2;
+    } else {
+      JSON_ASCII_BYTE_LENGTHS[code] = 1;
+    }
+  }
+
+  function canonicalizeSettingsObjectForHash(settingsObj) {
     return JSON.stringify({
-      enabled: normalized.enabled,
-      interval: normalized.interval,
-      feedMode: normalized.feedMode,
-      watchOnly: normalized.watchOnly,
-      historyDays: normalized.historyDays,
-      openPositionMode: normalized.openPositionMode,
-      theme: normalized.theme,
-      fontFamily: normalized.fontFamily,
-      fontSize: normalized.fontSize,
-      watchRules: normalized.watchRules.map(rule => ({
+      enabled: settingsObj.enabled,
+      interval: settingsObj.interval,
+      feedMode: settingsObj.feedMode,
+      watchOnly: settingsObj.watchOnly,
+      historyDays: settingsObj.historyDays,
+      openPositionMode: settingsObj.openPositionMode,
+      theme: settingsObj.theme,
+      fontFamily: settingsObj.fontFamily,
+      fontSize: settingsObj.fontSize,
+      watchRules: (Array.isArray(settingsObj.watchRules) ? settingsObj.watchRules : []).map(rule => ({
         id: rule.id || '',
         source: rule.source || '',
         author: rule.author || '',
@@ -205,8 +215,7 @@
     });
   }
 
-  function computeSettingsHash(settings) {
-    const str = canonicalizeSettingsForHash(settings);
+  function computeHashFromString(str) {
     let hash = 0x811c9dc5;
     for (let i = 0; i < str.length; i++) {
       hash ^= str.charCodeAt(i);
@@ -215,11 +224,47 @@
     return `fnv1a-${(hash >>> 0).toString(16).padStart(8, '0')}`;
   }
 
-  function hasCustomSettings(raw = {}) {
+  function computeNormalizedSettingsHash(normalized) {
+    return computeHashFromString(canonicalizeSettingsObjectForHash(normalized));
+  }
+
+  // Backward-compatible hash for snapshots written by earlier versions before field migration (e.g. interval: 2 -> 5).
+  function computeRawSettingsHash(rawSettings, normalizedFallback) {
+    if (!rawSettings || typeof rawSettings !== 'object') return '';
+    const merged = { ...normalizedFallback };
+    for (let i = 0; i < SYNC_CONFIG_KEYS.length; i++) {
+      const key = SYNC_CONFIG_KEYS[i];
+      if (key === 'watchRules') continue;
+      if (Object.prototype.hasOwnProperty.call(rawSettings, key) && rawSettings[key] !== undefined) {
+        merged[key] = rawSettings[key];
+      }
+    }
+    if (Array.isArray(rawSettings.watchRules)) {
+      merged.watchRules = rawSettings.watchRules.filter(rule => rule && typeof rule === 'object');
+    }
+    return computeHashFromString(canonicalizeSettingsObjectForHash(merged));
+  }
+
+  function computeSettingsHash(settings) {
+    return computeNormalizedSettingsHash(normalizeSyncSettings(settings));
+  }
+
+  const DEFAULT_SYNC_CONFIG_HASH = computeSettingsHash(DEFAULT_SYNC_CONFIG);
+
+  function hasAnyConfigKey(raw) {
     if (!raw || typeof raw !== 'object') return false;
-    const hasAnyKey = SYNC_CONFIG_KEYS.some(key => Object.prototype.hasOwnProperty.call(raw, key) && raw[key] !== undefined);
-    if (!hasAnyKey) return false;
-    return computeSettingsHash(raw) !== computeSettingsHash(DEFAULT_SYNC_CONFIG);
+    for (let i = 0; i < SYNC_CONFIG_KEYS.length; i++) {
+      const key = SYNC_CONFIG_KEYS[i];
+      if (Object.prototype.hasOwnProperty.call(raw, key) && raw[key] !== undefined) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function hasCustomSettings(raw = {}) {
+    if (!hasAnyConfigKey(raw)) return false;
+    return computeSettingsHash(raw) !== DEFAULT_SYNC_CONFIG_HASH;
   }
 
   function buildConfigSnapshot(storageData = {}, options = {}) {
@@ -237,13 +282,55 @@
   }
 
   function getUtf8ByteLength(text) {
-    if (typeof TextEncoder === 'function') {
-      return new TextEncoder().encode(String(text)).length;
+    const str = String(text);
+    const len = str.length;
+    let bytes = 0;
+    for (let i = 0; i < len; i++) {
+      const code = str.charCodeAt(i);
+      if (code < 0x80) {
+        bytes += 1;
+      } else if (code < 0x800) {
+        bytes += 2;
+      } else if (code >= 0xd800 && code <= 0xdbff && i + 1 < len) {
+        const next = str.charCodeAt(i + 1);
+        if (next >= 0xdc00 && next <= 0xdfff) {
+          bytes += 4;
+          i++;
+        } else {
+          bytes += 3;
+        }
+      } else {
+        bytes += 3;
+      }
     }
-    if (typeof Buffer === 'function') {
-      return Buffer.byteLength(String(text), 'utf8');
+    return bytes;
+  }
+
+  function getJsonEncodedStringBytes(text) {
+    const str = String(text);
+    const len = str.length;
+    let bytes = 2; // outer JSON quotes
+    for (let i = 0; i < len; i++) {
+      const code = str.charCodeAt(i);
+      if (code < 128) {
+        bytes += JSON_ASCII_BYTE_LENGTHS[code];
+      } else if (code < 0x800) {
+        bytes += 2;
+      } else if (code >= 0xd800 && code <= 0xdbff) {
+        const next = i + 1 < len ? str.charCodeAt(i + 1) : 0;
+        if (next >= 0xdc00 && next <= 0xdfff) {
+          bytes += 4;
+          i++;
+        } else {
+          bytes += 6;
+        }
+      } else if (code >= 0xdc00 && code <= 0xdfff) {
+        bytes += 6;
+      } else {
+        bytes += 3;
+      }
     }
-    return unescape(encodeURIComponent(String(text))).length;
+    return bytes;
   }
 
   function parseConfigSnapshot(input) {
@@ -293,37 +380,62 @@
     };
   }
 
-  function getJsonEncodedCharBytes(ch) {
-    return getUtf8ByteLength(JSON.stringify(ch).slice(1, -1));
-  }
-
   function splitUtf8String(text, maxEncodedBytes = SYNC_CHUNK_MAX_BYTES) {
     const str = String(text);
-    const totalEncodedBytes = getUtf8ByteLength(JSON.stringify(str));
-    if (totalEncodedBytes > SYNC_TOTAL_MAX_BYTES) {
-      const error = new Error('配置体积超出浏览器同步上限，请使用导出备份。');
-      error.code = 'QUOTA_EXCEEDED';
-      throw error;
-    }
     const maxBodyBytes = Math.max(256, maxEncodedBytes - SYNC_CHUNK_KEY_OVERHEAD_BYTES);
-    if (totalEncodedBytes <= maxBodyBytes) return [str];
+    const len = str.length;
+    if (len === 0) return [''];
 
     const chunks = [];
-    let current = '';
-    let currentBytes = 2; // outer JSON quotes
+    let totalEncodedBytes = 2; // outer JSON quotes for unsplit string
+    let chunkStart = 0;
+    let currentBytes = 2; // outer JSON quotes for current chunk
 
-    for (const ch of str) {
-      const chBytes = getJsonEncodedCharBytes(ch);
-      if (currentBytes + chBytes > maxBodyBytes && current.length > 0) {
-        chunks.push(current);
-        current = ch;
+    for (let i = 0; i < len; ) {
+      const code = str.charCodeAt(i);
+      let step = 1;
+      let chBytes;
+      if (code < 128) {
+        chBytes = JSON_ASCII_BYTE_LENGTHS[code];
+      } else if (code < 0x800) {
+        chBytes = 2;
+      } else if (code >= 0xd800 && code <= 0xdbff) {
+        const next = i + 1 < len ? str.charCodeAt(i + 1) : 0;
+        if (next >= 0xdc00 && next <= 0xdfff) {
+          chBytes = 4;
+          step = 2;
+        } else {
+          chBytes = 6;
+        }
+      } else if (code >= 0xdc00 && code <= 0xdfff) {
+        chBytes = 6;
+      } else {
+        chBytes = 3;
+      }
+
+      totalEncodedBytes += chBytes;
+      if (totalEncodedBytes > SYNC_TOTAL_MAX_BYTES) {
+        const error = new Error('配置体积超出浏览器同步上限，请使用导出备份。');
+        error.code = 'QUOTA_EXCEEDED';
+        throw error;
+      }
+
+      if (currentBytes + chBytes > maxBodyBytes && i > chunkStart) {
+        chunks.push(str.slice(chunkStart, i));
+        chunkStart = i;
         currentBytes = 2 + chBytes;
       } else {
-        current += ch;
         currentBytes += chBytes;
       }
+      i += step;
     }
-    if (current.length > 0) chunks.push(current);
+
+    if (chunks.length === 0) {
+      return [str];
+    }
+    if (chunkStart < len) {
+      chunks.push(str.slice(chunkStart, len));
+    }
 
     if (chunks.length > SYNC_MAX_CHUNKS) {
       const error = new Error('配置分片数量超出浏览器同步上限，请使用导出备份。');
@@ -340,7 +452,7 @@
     });
     const serialized = JSON.stringify(normalized.settings);
     const chunks = splitUtf8String(serialized, SYNC_CHUNK_MAX_BYTES);
-    const hash = computeSettingsHash(normalized.settings);
+    const hash = computeNormalizedSettingsHash(normalized.settings);
     const meta = {
       schemaVersion: normalized.schemaVersion,
       updatedAt: normalized.updatedAt,
@@ -380,9 +492,12 @@
       settings
     });
     if (!parsed.ok) return null;
-    const revision = computeSettingsHash(parsed.snapshot.settings);
+    const revision = computeNormalizedSettingsHash(parsed.snapshot.settings);
     if (typeof meta.hash === 'string' && meta.hash && meta.hash !== revision) {
-      return null;
+      const rawRevision = computeRawSettingsHash(settings, parsed.snapshot.settings);
+      if (meta.hash !== rawRevision) {
+        return null;
+      }
     }
     return {
       snapshot: parsed.snapshot,
@@ -392,8 +507,8 @@
 
   function resolveInitialSyncAction({ localRaw = {}, localUpdatedAt = '', remoteSnapshot = null } = {}) {
     const localSettings = normalizeSyncSettings(localRaw);
-    const localHash = computeSettingsHash(localSettings);
-    const localCustom = hasCustomSettings(localRaw);
+    const localHash = computeNormalizedSettingsHash(localSettings);
+    const localCustom = hasAnyConfigKey(localRaw) && localHash !== DEFAULT_SYNC_CONFIG_HASH;
 
     if (!remoteSnapshot || !remoteSnapshot.settings) {
       return localCustom
@@ -402,7 +517,7 @@
     }
 
     const remoteSettings = normalizeSyncSettings(remoteSnapshot.settings);
-    const remoteHash = computeSettingsHash(remoteSettings);
+    const remoteHash = computeNormalizedSettingsHash(remoteSettings);
     if (localHash === remoteHash) {
       return { action: 'noop', reason: 'in-sync', localHash, remoteHash };
     }
@@ -522,6 +637,7 @@
     SYNC_SCHEMA_VERSION,
     SYNC_CONFIG_KEYS,
     DEFAULT_SYNC_CONFIG,
+    DEFAULT_SYNC_CONFIG_HASH,
     DEFAULT_SYNC_STATE,
     SYNC_META_KEY,
     SYNC_CHUNK_PREFIX,
@@ -536,6 +652,9 @@
     parseConfigSnapshot,
     computeSettingsHash,
     hasCustomSettings,
+    getUtf8ByteLength,
+    getJsonEncodedStringBytes,
+    splitUtf8String,
     chunkSnapshotSettings,
     assembleSnapshotFromChunks,
     resolveInitialSyncAction,

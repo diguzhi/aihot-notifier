@@ -16,11 +16,30 @@
   }
 
   function isVisibleInFeedMode(item, mode) {
-    return normalizeFeedMode(mode) === 'all' || item?.selected === true;
+    if (!item || typeof item !== 'object' || Array.isArray(item)) return false;
+    return normalizeFeedMode(mode) === 'all' || item.selected === true;
   }
 
   function projectHistory(history, mode) {
-    return (history || []).filter(item => isVisibleInFeedMode(item, mode));
+    if (!Array.isArray(history)) return [];
+    const normalizedMode = normalizeFeedMode(mode);
+    const result = [];
+    if (normalizedMode === 'all') {
+      for (let i = 0; i < history.length; i++) {
+        const item = history[i];
+        if (item && typeof item === 'object' && !Array.isArray(item)) {
+          result.push(item);
+        }
+      }
+      return result;
+    }
+    for (let i = 0; i < history.length; i++) {
+      const item = history[i];
+      if (item && typeof item === 'object' && !Array.isArray(item) && item.selected === true) {
+        result.push(item);
+      }
+    }
+    return result;
   }
 
   return { normalizeFeedMode, normalizeHistoryDays, isVisibleInFeedMode, projectHistory };

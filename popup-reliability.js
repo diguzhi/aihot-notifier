@@ -145,6 +145,7 @@
           await deps.persist(nextConfig);
         } catch (error) {
           if (requestId === generation) {
+            pendingLocalIntent = null;
             if (deps.apply && previous) deps.apply(previous);
           }
           throw error;
@@ -184,11 +185,30 @@
     };
   }
 
+  function findFirstVisibleElement(items, listTop) {
+    let low = 0;
+    let high = items.length - 1;
+    let found = -1;
+    while (low <= high) {
+      const mid = (low + high) >>> 1;
+      if (items[mid].getBoundingClientRect().bottom >= listTop) {
+        found = mid;
+        high = mid - 1;
+      } else {
+        low = mid + 1;
+      }
+    }
+    return found >= 0 ? items[found] : null;
+  }
+
   function captureScrollAnchor(scroller, itemSelector = '.item') {
     if (!scroller) return null;
+    if (typeof scroller.getVirtualScrollAnchor === 'function') {
+      return scroller.getVirtualScrollAnchor();
+    }
     const listTop = scroller.getBoundingClientRect().top;
     const items = Array.from(scroller.querySelectorAll(itemSelector));
-    const anchorItem = items.find(item => item.getBoundingClientRect().bottom >= listTop);
+    const anchorItem = findFirstVisibleElement(items, listTop);
     if (!anchorItem) return null;
     const anchorWasUnreadWatch = anchorItem.classList?.contains('unread') &&
       anchorItem.classList?.contains('watch-item');
@@ -218,6 +238,9 @@
 
   function restoreScrollAnchor(scroller, anchor, options = {}) {
     if (!scroller || !anchor) return false;
+    if (typeof scroller.restoreVirtualScrollAnchor === 'function') {
+      return scroller.restoreVirtualScrollAnchor(anchor, options);
+    }
     const fallbackScrollTop = Number.isFinite(anchor.scrollTop) ? Math.max(anchor.scrollTop, 0) : 0;
     const maxJump = Number.isFinite(options.maxJump) ? Math.max(options.maxJump, 0) : Infinity;
     const items = Array.from(scroller.querySelectorAll(options.itemSelector || '.item'));
@@ -387,12 +410,30 @@
     return (hash >>> 0).toString(36);
   }
 
-  function buildHistoryRenderSignature(history, historyDays, watchRules, isRead = () => false) {
+  function buildHistoryRenderSignature(history, historyDays, watchRules, isRead = () => false, options = null) {
+    const items = Array.isArray(history) ? history : [];
+    const watchRuleOrder = (Array.isArray(watchRules) ? watchRules : [])
+      .map(rule => `${rule?.id || ''}:${rule?.enabled !== false ? 1 : 0}`);
+    if (options && Number.isInteger(options.historyRevision)) {
+      const first = items[0];
+      const last = items[items.length - 1];
+      return JSON.stringify({
+        rev: options.historyRevision,
+        feedMode: options.feedMode || '',
+        historyDays,
+        watchOnly: options.watchOnly === true ? 1 : 0,
+        watchRuleOrder,
+        count: items.length,
+        firstKey: first ? (first.id || first.permalink || first.url || '') : '',
+        lastKey: last ? (last.id || last.permalink || last.url || '') : '',
+        readDigest: options.readDigest || '',
+        pinnedKeys: Array.isArray(options.pinnedKeys) ? options.pinnedKeys : []
+      });
+    }
     return JSON.stringify({
       historyDays,
-      watchRuleOrder: (Array.isArray(watchRules) ? watchRules : [])
-        .map(rule => `${rule?.id || ''}:${rule?.enabled !== false ? 1 : 0}`),
-      items: (Array.isArray(history) ? history : []).map(item => [
+      watchRuleOrder,
+      items: items.map(item => [
         item?.url,
         item?.id || '',
         item?.permalink || '',
@@ -629,18 +670,20 @@
 
       const storageData = await storageDataPromise;
       if (deps.onStorageResolved) deps.onStorageResolved(storageData);
-      if (!isCurrent() || deps.normalizeFeedMode(storageData.feedMode) !== committedMode) {
+      if (!isCurrent()) {
         return { stale: true };
       }
-      const preparedData = deps.prepareStorage(storageData, cachedData);
+      const authoritativeMode = deps.normalizeFeedMode(storageData.feedMode);
+      const effectiveCachedData = authoritativeMode === committedMode ? cachedData : null;
+      const preparedData = deps.prepareStorage(storageData, effectiveCachedData);
       if (!isCurrent()) return { stale: true };
-      deps.applyStorage(preparedData, committedMode);
-      // Cache-miss: let browser paint the skeleton before rendering heavy content.
-      if (!cachedData) {
+      deps.applyStorage(preparedData, authoritativeMode);
+      // Cache-miss (or mode drift): let browser paint before rendering heavy content.
+      if (!effectiveCachedData) {
         await deps.waitForPaint();
         if (!isCurrent()) return { stale: true };
       }
-      deps.renderStorage(preparedData, committedMode);
+      deps.renderStorage(preparedData, authoritativeMode);
       return { stale: false, data: preparedData };
     }
 
@@ -706,8 +749,22 @@
     return `${Math.ceil(remainingSec / 60)} 分钟`;
   }
 
+  function isWafRateLimitStatus(status) {
+    return status === 566 || status === 567;
+  }
+
   function formatRefreshErrorMessage(error, nowMs = Date.now()) {
     const waitLabel = formatBackoffWait(error?.nextAllowedPollAt, nowMs);
+    if (isWafRateLimitStatus(Number(error?.status))) {
+      if (error?.partial === true) {
+        return waitLabel
+          ? `已更新最新内容，触发站点频率限制，其余分页请 ${waitLabel}后再试。`
+          : '已更新最新内容，触发站点频率限制，请稍后再试。';
+      }
+      return waitLabel
+        ? `触发站点频率限制，请 ${waitLabel}后再试。`
+        : '触发站点频率限制，请稍后再试。';
+    }
     if (error?.backoff === true) {
       return waitLabel ? `刷新冷却中，请 ${waitLabel}后再试。` : '刷新冷却中，请稍后再试。';
     }
@@ -722,6 +779,11 @@
 
   function formatFeedModeErrorMessage(error, nowMs = Date.now()) {
     const waitLabel = formatBackoffWait(error?.nextAllowedPollAt, nowMs);
+    if (isWafRateLimitStatus(Number(error?.status))) {
+      return waitLabel
+        ? `触发站点频率限制，请 ${waitLabel}后再试，已恢复原选择。`
+        : '触发站点频率限制，请稍后再试，已恢复原选择。';
+    }
     if (error?.backoff === true) {
       return waitLabel ? `刷新冷却中，请 ${waitLabel}后再试，已恢复原选择。` : '刷新冷却中，请稍后再试，已恢复原选择。';
     }

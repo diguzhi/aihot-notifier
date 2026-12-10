@@ -45,7 +45,7 @@ const addWatchRuleBtn = document.getElementById('addWatchRule');
 const popupStatusEl = document.getElementById('popupStatus');
 const popupReliability = window.PopupReliability;
 const { normalizeFeedMode, normalizeHistoryDays, projectHistory } = window.FeedState;
-const { splitWatchKeywords, normalizeWatchRuleList, mergeWatchRuleInput, removeWatchRuleKeyword } = window.WatchRules;
+const { splitWatchKeywords, normalizeWatchRuleList, mergeWatchRuleInput, removeWatchRuleKeyword, getActiveWatchRuleIdSet } = window.WatchRules;
 const { getSafeHttpsUrl, openHttpsUrl, runOpenItemMutation, removeOptimisticReadAliases, createConfigMutationController, createFeedModeSwitchController, createLatestWinsLoadController, createPopupInitializationController, createPopupStorageChangeHandler, createAllFeedContinuationStatusController, createSessionWatchPinTracker, formatRefreshErrorMessage, formatFeedModeErrorMessage, hasActiveWatchRuleMatch, moveWatchRule, captureWatchRuleActionFocus, restoreWatchRuleActionFocus, sortWatchItemsByRulePriority, buildHistoryRenderSignature, captureScrollAnchor, buildScrollPosition, restoreScrollAnchor, applyOptimisticReadState, runMarkAllReadMutation } = popupReliability;
 const sessionWatchPinTracker = createSessionWatchPinTracker();
 // 最近一次渲染是否处于「只看特关」，决定「全部已读」的标记范围与用户所见一致。
@@ -63,16 +63,25 @@ const CATEGORY_MAP = {
 };
 
 const VALID_THEMES = new Set(['dark', 'green-dark', 'chrome-dark', 'slate-night']);
+const VALID_FONT_SIZES = new Set(['small', 'medium', 'large', 'xlarge', 'xxlarge']);
 const DEFAULT_INTERVAL = 5;
-const MIN_INTERVAL = 2;
+const MIN_INTERVAL = 5;
 const DEFAULT_HISTORY_DAYS = 1;
+const POPUP_META_CACHE_KEY = 'popupMetaCache';
+const POPUP_PREVIEW_CACHE_KEY = 'popupPreviewCache';
 const POPUP_CACHE_KEY = 'popupDataSnapshot';
 const POPUP_SESSION_KEY = 'popupWarmSession';
 const POPUP_SCROLL_KEY = 'popupScrollPosition';
-const POPUP_CACHE_VERSION = 4;
+const POPUP_CACHE_VERSION = 5;
+const POPUP_PREVIEW_LIMIT = 40;
 const POPUP_CACHE_TTL_MS = 30 * 60 * 1000;
 const POPUP_SCROLL_TTL_MS = 30 * 60 * 1000;
 const POPUP_SCROLL_SAVE_DELAY_MS = 200;
+const RUNTIME_MESSAGE_TIMEOUT_MS = 10000;
+const RUNTIME_NETWORK_MESSAGE_TIMEOUT_MS = 35000;
+const RUNTIME_RETRY_DELAY_MS = 150;
+const VIRTUAL_LIST_THRESHOLD = 40;
+const VIRTUAL_OVERSCAN_ITEMS = 6;
 const BUTTON_RESULT_CLASSES = ['is-result-accent', 'is-result-danger', 'is-result-ok'];
 const buttonResultCleanups = new WeakMap();
 // Refresh and feed-mode switching share one spinner; it stops only after every owner ends.
@@ -101,9 +110,78 @@ let lastRenderSignature = '';
 let scrollSaveTimer = 0;
 let scrollPersistenceSuppressed = false;
 let cachedHistoryScrollHeight = 0;
+let deferredInitialScrollRestore = false;
 let feedModeSwitchController = null;
 let lastCommittedConfig = null;
 const enqueuePopupMutation = popupReliability.createMutationQueue();
+
+function safeStorageGet(key) {
+  try {
+    return localStorage.getItem(key);
+  } catch (_e) {
+    return null;
+  }
+}
+
+function safeStorageSet(key, value) {
+  try {
+    localStorage.setItem(key, value);
+    return true;
+  } catch (_e) {
+    return false;
+  }
+}
+
+function safeStorageRemove(key) {
+  try {
+    localStorage.removeItem(key);
+    return true;
+  } catch (_e) {
+    return false;
+  }
+}
+
+function isTransientSwWakeError(error) {
+  const message = String(error?.message || error || '');
+  return /Receiving end does not exist|Could not establish connection/i.test(message);
+}
+
+async function sendRuntimeMessageWithTimeout(message, timeoutMs = RUNTIME_MESSAGE_TIMEOUT_MS, options = {}) {
+  const retry = options?.retry === true;
+  const sendOnce = () => new Promise((resolve, reject) => {
+    let settled = false;
+    const timerId = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      reject(new Error(`Message timed out after ${timeoutMs}ms`));
+    }, timeoutMs);
+    const finishResolve = response => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timerId);
+      resolve(response);
+    };
+    const finishReject = error => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timerId);
+      reject(error);
+    };
+    try {
+      Promise.resolve(chrome.runtime.sendMessage(message)).then(finishResolve, finishReject);
+    } catch (error) {
+      finishReject(error);
+    }
+  });
+
+  try {
+    return await sendOnce();
+  } catch (error) {
+    if (!retry || !isTransientSwWakeError(error)) throw error;
+    await new Promise(resolve => setTimeout(resolve, RUNTIME_RETRY_DELAY_MS));
+    return sendOnce();
+  }
+}
 
 const popupStatusController = popupReliability.createPopupStatusController((message, kind) => {
   if (!popupStatusEl) return;
@@ -392,33 +470,62 @@ function showButtonResult(button, className, elapsedMs) {
     if (!isMarkAllRead) return;
     button.classList.remove('is-confirmed');
     // Only hide mark-all-read button after animation if there are no unread items
-    if (document.querySelectorAll('.item.unread').length === 0) {
+    if (!hasAnyUnreadItem()) {
       button.classList.remove('visible');
     }
   });
 }
 
 
-function readPopupCache(expectedMode) {
+function readPopupMetaCache(expectedMode) {
   try {
-    const raw = localStorage.getItem(POPUP_CACHE_KEY);
+    const raw = safeStorageGet(POPUP_META_CACHE_KEY);
     if (!raw) return null;
 
     const cached = JSON.parse(raw);
-    if (!cached || cached.version !== POPUP_CACHE_VERSION || !cached.data) return null;
+    if (!cached || cached.version !== POPUP_CACHE_VERSION || !cached.data || typeof cached.data !== 'object') return null;
     if (cached.extensionVersion !== chrome.runtime.getManifest().version) return null;
     if (!cached.cachedAt || Date.now() - cached.cachedAt > POPUP_CACHE_TTL_MS) return null;
     const feedMode = normalizeFeedMode(cached.data.feedMode);
     if (expectedMode !== undefined && feedMode !== normalizeFeedMode(expectedMode)) return null;
     return {
       ...cached.data,
-      feedMode,
-      history: projectHistory(cached.data.history || [], feedMode)
+      feedMode
     };
   } catch (_e) {
-    localStorage.removeItem(POPUP_CACHE_KEY);
+    safeStorageRemove(POPUP_META_CACHE_KEY);
     return null;
   }
+}
+
+function readPopupPreviewCache(expectedMode, expectedWatchOnly) {
+  try {
+    const raw = safeStorageGet(POPUP_PREVIEW_CACHE_KEY);
+    if (!raw) return null;
+
+    const cached = JSON.parse(raw);
+    if (!cached || cached.version !== POPUP_CACHE_VERSION || !Array.isArray(cached.items)) return null;
+    if (cached.extensionVersion !== chrome.runtime.getManifest().version) return null;
+    if (!cached.cachedAt || Date.now() - cached.cachedAt > POPUP_CACHE_TTL_MS) return null;
+    const feedMode = normalizeFeedMode(cached.feedMode);
+    if (expectedMode !== undefined && feedMode !== normalizeFeedMode(expectedMode)) return null;
+    if (expectedWatchOnly !== undefined && Boolean(cached.watchOnly) !== Boolean(expectedWatchOnly)) return null;
+    return cached.items;
+  } catch (_e) {
+    safeStorageRemove(POPUP_PREVIEW_CACHE_KEY);
+    return null;
+  }
+}
+
+function readPopupCache(expectedMode) {
+  const meta = readPopupMetaCache(expectedMode);
+  if (!meta) return null;
+  const previewItems = readPopupPreviewCache(meta.feedMode, meta.watchOnly === true);
+  if (previewItems === null) return null;
+  return {
+    ...meta,
+    history: projectHistory(previewItems, meta.feedMode)
+  };
 }
 
 async function readWarmPopupCache(expectedMode) {
@@ -450,32 +557,65 @@ async function markPopupSessionWarm() {
 }
 
 function writePopupCache(partialData) {
+  if (!partialData || typeof partialData !== 'object') return;
   try {
-    const previous = readPopupCache() || {};
-    const nextMode = normalizeFeedMode(partialData.feedMode === undefined ? previous.feedMode : partialData.feedMode);
-    const data = {
-      ...previous,
-      ...partialData,
-      feedMode: nextMode
+    const hasHistory = Object.prototype.hasOwnProperty.call(partialData, 'history');
+    const { history: incomingHistory, ...metaPatch } = partialData;
+    const previousMeta = readPopupMetaCache() || {};
+    const nextMode = normalizeFeedMode(metaPatch.feedMode === undefined ? previousMeta.feedMode : metaPatch.feedMode);
+    const nextWatchOnly = metaPatch.watchOnly === undefined
+      ? previousMeta.watchOnly === true
+      : metaPatch.watchOnly === true;
+    const nextMeta = {
+      ...previousMeta,
+      ...metaPatch,
+      feedMode: nextMode,
+      watchOnly: nextWatchOnly
     };
-    if (Array.isArray(data.history)) data.history = projectHistory(data.history, nextMode);
-    if (previous.feedMode && previous.feedMode !== nextMode && !Object.prototype.hasOwnProperty.call(partialData, 'history')) {
-      delete data.history;
-    }
-    localStorage.setItem(POPUP_CACHE_KEY, JSON.stringify({
+    const now = Date.now();
+    const extensionVersion = chrome.runtime.getManifest().version;
+    safeStorageSet(POPUP_META_CACHE_KEY, JSON.stringify({
       version: POPUP_CACHE_VERSION,
-      extensionVersion: chrome.runtime.getManifest().version,
-      cachedAt: Date.now(),
-      data
+      extensionVersion,
+      cachedAt: now,
+      data: nextMeta
     }));
+    if (hasHistory) {
+      const projected = Array.isArray(incomingHistory) ? projectHistory(incomingHistory, nextMode) : [];
+      let previewSource = projected;
+      if (nextWatchOnly) {
+        const activeWatchRuleIds = getActiveWatchRuleIdSet(normalizeWatchRules(nextMeta.watchRules || []));
+        previewSource = projected.filter(item => hasActiveWatchRuleMatch(item, activeWatchRuleIds));
+      }
+      const previewItems = previewSource.slice(0, POPUP_PREVIEW_LIMIT);
+      safeStorageSet(POPUP_PREVIEW_CACHE_KEY, JSON.stringify({
+        version: POPUP_CACHE_VERSION,
+        extensionVersion,
+        cachedAt: now,
+        feedMode: nextMode,
+        watchOnly: nextWatchOnly,
+        items: previewItems
+      }));
+    } else if ((previousMeta.feedMode && previousMeta.feedMode !== nextMode) ||
+               (previousMeta.watchOnly !== undefined && Boolean(previousMeta.watchOnly) !== nextWatchOnly)) {
+      safeStorageRemove(POPUP_PREVIEW_CACHE_KEY);
+    }
+    if (safeStorageGet(POPUP_CACHE_KEY) !== null) {
+      safeStorageRemove(POPUP_CACHE_KEY);
+    }
   } catch (_e) {
     // Keep popup rendering fast even if localStorage is full or unavailable.
   }
 }
 
 function formatDateTime(isoStr) {
-  const d = new Date(isoStr || Date.now());
-  if (!Number.isFinite(d.getTime())) return '';
+  const preParsedMs = arguments.length > 1 ? arguments[1] : NaN;
+  const parsedMs = isoStr
+    ? (Number.isFinite(preParsedMs) && preParsedMs > 0 ? preParsedMs : Date.parse(isoStr))
+    : Date.now();
+  if (!Number.isFinite(parsedMs)) return '';
+  const d = formatDateTime._d || (formatDateTime._d = new Date(0));
+  d.setTime(parsedMs);
   const month = String(d.getMonth() + 1).padStart(2, '0');
   const day = String(d.getDate()).padStart(2, '0');
   const hours = String(d.getHours()).padStart(2, '0');
@@ -530,10 +670,46 @@ function updateHistoryScrollControls(options = {}) {
   scrollToBottomBtn.classList.toggle('visible', canScroll && maxScrollTop - scrollTop > 1);
 }
 
-function scrollHistoryTo(top) {
+function scrollHistoryTo(top, options = {}) {
   // Large grouped histories can expose compositor repaint gaps during smooth
   // scrolling; navigation buttons should jump directly to the requested edge.
+  if (virtualListState.active && options.toBottom === true) {
+    const MAX_BOTTOM_PASSES = 3;
+    const count = virtualListState.entries.length;
+    for (let pass = 0; pass < MAX_BOTTOM_PASSES; pass++) {
+      const total = virtualListState.offsets[count];
+      const maxTop = Math.max(Math.max(historyList.scrollHeight, total) - getVirtualViewportHeight(), 0);
+      historyList.scrollTo({ top: maxTop, behavior: 'auto' });
+      renderVirtualSlice(pass === 0);
+      const measuredTotal = virtualListState.offsets[count];
+      const nextMaxTop = Math.max(Math.max(historyList.scrollHeight, measuredTotal) - getVirtualViewportHeight(), 0);
+      if (Math.abs(historyList.scrollTop - nextMaxTop) <= 1 && virtualListState.endIndex === count) break;
+    }
+    const finalTotal = virtualListState.offsets[count];
+    const finalMaxTop = Math.max(Math.max(historyList.scrollHeight, finalTotal) - getVirtualViewportHeight(), 0);
+    if (Math.abs(historyList.scrollTop - finalMaxTop) > 1) {
+      historyList.scrollTo({ top: finalMaxTop, behavior: 'auto' });
+    }
+    renderVirtualSlice(false);
+    refreshUnreadNavigatorFromDom();
+    updateHistoryScrollControls();
+    return;
+  }
+
   historyList.scrollTo({ top, behavior: 'auto' });
+  if (virtualListState.active) {
+    renderVirtualSlice(true);
+    if (top <= 0 && historyList.scrollTop !== 0) {
+      historyList.scrollTo({ top: 0, behavior: 'auto' });
+      renderVirtualSlice(false);
+    }
+    refreshUnreadNavigatorFromDom();
+    updateHistoryScrollControls();
+  }
+}
+
+function scrollHistoryToBottom() {
+  scrollHistoryTo(historyList.scrollHeight, { toBottom: true });
 }
 
 let lastRenderedWatchRulesKey = '';
@@ -586,7 +762,7 @@ function renderWatchRules(rules, options = {}) {
 
 async function saveWatchRules(rules, options = {}) {
   const normalized = normalizeWatchRules(rules);
-  const response = await chrome.runtime.sendMessage({ type: 'saveWatchRules', watchRules: normalized });
+  const response = await sendRuntimeMessageWithTimeout({ type: 'saveWatchRules', watchRules: normalized });
   if (!response?.ok) throw new Error(response?.error || 'Failed to save watch rules');
   renderWatchRules(normalized, options);
   if (options.scrollToEnd && watchRulesList) {
@@ -595,6 +771,16 @@ async function saveWatchRules(rules, options = {}) {
   updateWatchRulesScrollHint();
   requestAnimationFrame(updateSettingsScrollHint);
 }
+
+const DEFAULT_CATEGORY = Object.freeze({ cls: 'cat-default', label: '' });
+const HTML_ESCAPE_RE = /[&<>"']/g;
+const HTML_ESCAPE_MAP = {
+  '&': '&amp;',
+  '<': '&lt;',
+  '>': '&gt;',
+  '"': '&quot;',
+  "'": '&#39;'
+};
 
 function renderItemHtml(item, isUnread, options = {}) {
   const cat = getCategory(item.category);
@@ -607,47 +793,67 @@ function renderItemHtml(item, isUnread, options = {}) {
   const watchTagHtml = isWatch && options.showWatchTag !== false ? '<span class="watch-badge">特关</span>' : '';
   const summary = escapeHtml(item.summary || '');
   const summaryHtml = summary ? `<div class="item-summary">${summary}</div>` : '';
-  const stateKey = getItemStateKey(item);
-  const openUrl = getItemOpenUrl(item);
-  return `<div class="item ${isUnread ? 'unread' : 'read'} ${isWatch ? 'watch-item' : ''}" data-key="${escapeHtml(stateKey)}" data-url="${escapeHtml(openUrl)}"${options.watchPinned ? ' data-watch-pinned="true"' : ''} role="link" tabindex="0">
+  const stateKey = options.stateKey !== undefined ? options.stateKey : getItemStateKey(item);
+  const openUrl = options.openUrl !== undefined ? options.openUrl : getItemOpenUrl(item);
+  const indexAttr = Number.isInteger(options.virtualIndex) ? ` data-vindex="${options.virtualIndex}"` : '';
+  const lastCls = options.isLastItem ? ' is-last-item' : '';
+  return `<div class="item ${isUnread ? 'unread' : 'read'} ${isWatch ? 'watch-item' : ''}${lastCls}" data-key="${escapeHtml(stateKey)}" data-url="${escapeHtml(openUrl)}"${options.watchPinned ? ' data-watch-pinned="true"' : ''}${indexAttr} role="link" tabindex="0">
     <div class="item-body">
-      <div class="item-title">${options.prefix || ''}${title}</div>
+      <div class="item-title">${title}</div>
       ${summaryHtml}
       <div class="item-meta">
         ${watchTagHtml}
         ${tagHtml}
         <span class="item-source">${source}</span>
         <span class="sep"></span>
-        <span class="item-datetime">${formatDateTime(item.time)}</span>
+        <span class="item-datetime">${formatDateTime(item.time, options.timeMs)}</span>
       </div>
     </div>
   </div>`;
 }
 
 function getCategory(category) {
-  if (!category) return { cls: 'cat-default', label: '' };
-  if (CATEGORY_MAP[category]) return CATEGORY_MAP[category];
-  return { cls: 'cat-default', label: '' };
+  if (typeof category !== 'string' || !category) return DEFAULT_CATEGORY;
+  if (Object.prototype.hasOwnProperty.call(CATEGORY_MAP, category)) return CATEGORY_MAP[category];
+  return DEFAULT_CATEGORY;
 }
 
 function escapeHtml(str) {
-  if (!str) return '';
-  return str.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+  if (str === null || str === undefined || str === '') return '';
+  return String(str).replace(HTML_ESCAPE_RE, ch => HTML_ESCAPE_MAP[ch]);
+}
+
+const SAFE_URL_CACHE_LIMIT = 4096;
+const safeUrlCache = new Map();
+const CANONICAL_FAST_HTTPS_RE = /^https:\/\/(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+[a-z]{2,}\/[A-Za-z0-9\-._~!$&()*+,;=:@/?#%]*$/;
+
+function getFastHttpsUrl(value) {
+  if (typeof value !== 'string' || value.length <= 12) return '';
+  if (!CANONICAL_FAST_HTTPS_RE.test(value)) return '';
+  if (value.includes('/.')) return '';
+  return value;
+}
+
+function getCachedSafeHttpsUrl(value) {
+  if (typeof value !== 'string' || !value) return '';
+  const fast = getFastHttpsUrl(value);
+  if (fast) return fast;
+  if (safeUrlCache.has(value)) return safeUrlCache.get(value);
+  const normalized = getSafeHttpsUrl(value);
+  if (safeUrlCache.size >= SAFE_URL_CACHE_LIMIT) safeUrlCache.clear();
+  safeUrlCache.set(value, normalized);
+  return normalized;
 }
 
 function getItemOpenUrl(item) {
-  return getSafeHttpsUrl(item && (item.url || item.permalink || ''));
+  if (!item || typeof item !== 'object') return '';
+  const raw = item.url || item.permalink || '';
+  return getCachedSafeHttpsUrl(raw);
 }
 
 function getItemStateKey(item) {
-  return item && (item.id || item.permalink || item.url || '');
-}
-
-function getItemAliases(item) {
-  if (!item) return [];
-  return [getItemStateKey(item), item.id, item.permalink, item.url]
-    .filter(Boolean)
-    .filter((value, index, arr) => arr.indexOf(value) === index);
+  if (!item || typeof item !== 'object') return '';
+  return String(item.id || item.permalink || item.url || '');
 }
 
 function normalizeTheme(theme) {
@@ -659,14 +865,19 @@ function normalizeFontFamily(font) {
   return VALID_FONTS.has(font) ? font : 'system';
 }
 
+function normalizeFontSize(size) {
+  return VALID_FONT_SIZES.has(size) ? size : 'medium';
+}
+
 function normalizeOpenPositionMode(mode) {
   return VALID_OPEN_POSITION_MODES.has(mode) ? mode : 'free';
 }
 
-function getScrollContext(data) {
+function getScrollContext(data = {}) {
   return {
     feedMode: normalizeFeedMode(data.feedMode),
-    historyDays: normalizeHistoryDays(data.historyDays)
+    historyDays: normalizeHistoryDays(data.historyDays),
+    watchOnly: data.watchOnly === true
   };
 }
 
@@ -677,22 +888,23 @@ function getScrollDiagnostics(position = {}) {
     anchorUrl: String(position.anchorUrl || '').slice(0, 120),
     offsetTop: Number.isFinite(position.offsetTop) ? Math.round(position.offsetTop * 10) / 10 : null,
     feedMode: position.feedMode || '',
-    historyDays: Number(position.historyDays || 0)
+    historyDays: Number(position.historyDays || 0),
+    watchOnly: position.watchOnly === true
   };
 }
 
 function readScrollPosition() {
   try {
-    const raw = localStorage.getItem(POPUP_SCROLL_KEY);
+    const raw = safeStorageGet(POPUP_SCROLL_KEY);
     if (!raw) return null;
     const position = JSON.parse(raw);
     if (!position || !position.savedAt || Date.now() - position.savedAt > POPUP_SCROLL_TTL_MS) {
-      localStorage.removeItem(POPUP_SCROLL_KEY);
+      safeStorageRemove(POPUP_SCROLL_KEY);
       return null;
     }
     return position;
   } catch (_e) {
-    localStorage.removeItem(POPUP_SCROLL_KEY);
+    safeStorageRemove(POPUP_SCROLL_KEY);
     return null;
   }
 }
@@ -704,8 +916,9 @@ function writeScrollPosition(data = {}, anchor = null) {
     ? { ...anchor, ...context, savedAt: Date.now() }
     : buildScrollPosition(historyList, context);
   try {
-    localStorage.setItem(POPUP_SCROLL_KEY, JSON.stringify(position));
-    logPerf('scroll-save', getScrollDiagnostics(position));
+    if (safeStorageSet(POPUP_SCROLL_KEY, JSON.stringify(position))) {
+      logPerf('scroll-save', getScrollDiagnostics(position));
+    }
   } catch (_e) {
     // Scroll position is a convenience only.
   }
@@ -716,7 +929,7 @@ function clearScrollPosition() {
     clearTimeout(scrollSaveTimer);
     scrollSaveTimer = 0;
   }
-  localStorage.removeItem(POPUP_SCROLL_KEY);
+  safeStorageRemove(POPUP_SCROLL_KEY);
 }
 
 function scheduleScrollPositionWrite(data = {}) {
@@ -746,16 +959,29 @@ function suppressScrollPersistenceForFrames(frameCount = 3) {
   requestAnimationFrame(release);
 }
 
-function getFirstVisibleItem() {
-  const listTop = historyList.getBoundingClientRect().top;
+function findRestoredAnchorOffsetTop(anchorKey, anchorUrl) {
   const items = historyList.querySelectorAll('.item');
-  for (const item of items) {
-    if (item.getBoundingClientRect().bottom >= listTop) return item;
+  let el = null;
+  if (anchorKey) {
+    for (let i = 0; i < items.length; i++) {
+      if (items[i]?.dataset?.key === anchorKey) {
+        el = items[i];
+        break;
+      }
+    }
+  } else if (anchorUrl) {
+    for (let i = 0; i < items.length; i++) {
+      if (items[i]?.dataset?.url === anchorUrl) {
+        el = items[i];
+        break;
+      }
+    }
   }
-  return items[0] || null;
+  if (!el || typeof el.getBoundingClientRect !== 'function') return null;
+  return el.getBoundingClientRect().top - historyList.getBoundingClientRect().top;
 }
 
-function restoreScrollPosition(data) {
+function restoreScrollPosition(data, options = {}) {
   const position = readScrollPosition();
   const beforeScrollTop = historyList.scrollTop;
   if (!position) {
@@ -764,12 +990,14 @@ function restoreScrollPosition(data) {
   }
 
   const context = getScrollContext(data);
-  if (position.feedMode !== context.feedMode || position.historyDays !== context.historyDays) {
+  const watchOnlyMismatch = position.watchOnly !== undefined && Boolean(position.watchOnly) !== context.watchOnly;
+  if (position.feedMode !== context.feedMode || position.historyDays !== context.historyDays || watchOnlyMismatch) {
     logPerf('scroll-restore', {
       result: 'context-mismatch',
       beforeScrollTop,
       currentFeedMode: context.feedMode,
       currentHistoryDays: context.historyDays,
+      currentWatchOnly: context.watchOnly,
       ...getScrollDiagnostics(position)
     });
     return false;
@@ -785,6 +1013,21 @@ function restoreScrollPosition(data) {
       anchorWasUnreadWatch: position.anchorWasUnreadWatch,
       anchorWasPinnedWatch: position.anchorWasPinnedWatch
     })) {
+      if (options.isPreviewCache === true) {
+        const actualOffsetTop = findRestoredAnchorOffsetTop(position.anchorKey, position.anchorUrl);
+        if (actualOffsetTop !== null && Math.abs(actualOffsetTop - position.offsetTop) > 2) {
+          // Warm preview hit bottom clamp before reaching the saved offset; finish restore on full storage.
+          deferredInitialScrollRestore = true;
+          logPerf('scroll-restore', {
+            result: 'deferred-preview-clamped',
+            beforeScrollTop,
+            afterScrollTop: historyList.scrollTop,
+            actualOffsetTop: Math.round(actualOffsetTop * 10) / 10,
+            ...getScrollDiagnostics(position)
+          });
+          return true;
+        }
+      }
       logPerf('scroll-restore', {
         result: 'anchor',
         beforeScrollTop,
@@ -793,10 +1036,28 @@ function restoreScrollPosition(data) {
       });
       return true;
     }
+    if (options.isPreviewCache === true) {
+      // Saved anchor is deeper than the warm preview slice; defer until full storage renders.
+      deferredInitialScrollRestore = true;
+      historyList.scrollTop = 0;
+      logPerf('scroll-restore', { result: 'deferred-preview', beforeScrollTop, ...getScrollDiagnostics(position) });
+      return true;
+    }
+  }
+
+  if (options.isPreviewCache === true && Number.isFinite(position.scrollTop) && position.scrollTop > 0) {
+    const maxPreviewScroll = Math.max((historyList.scrollHeight || 0) - (historyList.clientHeight || 0), 0);
+    if (position.scrollTop > maxPreviewScroll) {
+      deferredInitialScrollRestore = true;
+      historyList.scrollTop = 0;
+      logPerf('scroll-restore', { result: 'deferred-preview', beforeScrollTop, ...getScrollDiagnostics(position) });
+      return true;
+    }
   }
 
   if (Number.isFinite(position.scrollTop)) {
     historyList.scrollTop = Math.max(position.scrollTop, 0);
+    if (virtualListState.active) renderVirtualSlice(true);
     logPerf('scroll-restore', {
       result: 'scroll-top',
       beforeScrollTop,
@@ -810,24 +1071,38 @@ function restoreScrollPosition(data) {
   return false;
 }
 
-function applyInitialPosition(data) {
-  if (normalizeOpenPositionMode(data.openPositionMode) === 'free' && restoreScrollPosition(data)) return;
+function applyInitialPosition(data, options = {}) {
+  deferredInitialScrollRestore = false;
+  const mode = normalizeOpenPositionMode(data.openPositionMode);
+  if (mode === 'free' && restoreScrollPosition(data, options)) return;
+  if (options.isPreviewCache === true && !hasAnyUnreadItem()) {
+    deferredInitialScrollRestore = true;
+    return;
+  }
   scrollToFirstUnread();
 }
 
 function getReadAllBefore(data) {
   return [data.readAllBefore, ...Object.values(data.readAllBeforeByMode || {})]
-    .filter(value => value && Number.isFinite(new Date(value).getTime()))
-    .reduce((latest, value) => !latest || new Date(value) > new Date(latest) ? value : latest, '');
+    .filter(value => value && Number.isFinite(Date.parse(value)))
+    .reduce((latest, value) => !latest || Date.parse(value) > Date.parse(latest) ? value : latest, '');
 }
 
 function getItemTime(item) {
-  return new Date(item.time || item.discoveredAt || 0).getTime();
+  if (!item || typeof item !== 'object') return 0;
+  const raw = item.time || item.discoveredAt || '';
+  if (!raw) return 0;
+  const ms = Date.parse(raw);
+  return Number.isFinite(ms) ? ms : 0;
 }
 
-function getUnreadReferenceTime(item) {
-  const itemTime = getItemTime(item);
-  const discoveredAt = new Date(item.discoveredAt || item.time).getTime();
+function getUnreadReferenceTime(item, precomputedTimeMs) {
+  if (!item || typeof item !== 'object') return 0;
+  const itemTime = Number.isFinite(precomputedTimeMs) ? precomputedTimeMs : getItemTime(item);
+  const discoveredRaw = item.discoveredAt || item.time || '';
+  const discoveredAt = discoveredRaw === item.time && Number.isFinite(itemTime)
+    ? itemTime
+    : (discoveredRaw ? Date.parse(discoveredRaw) : NaN);
   // A future publication time cannot make an item newer than its discovery.
   const cappedItemTime = Number.isFinite(discoveredAt) && Number.isFinite(itemTime)
     ? Math.min(itemTime, discoveredAt)
@@ -838,12 +1113,9 @@ function getUnreadReferenceTime(item) {
   );
 }
 
-function isWithinHistoryWindow(item, cutoff) {
-  return getUnreadReferenceTime(item) > cutoff;
-}
-
 function isWithinDisplayWindow(item, cutoff) {
-  const publishedAt = new Date(item?.time || 0).getTime();
+  if (!item || typeof item !== 'object' || !item.time) return false;
+  const publishedAt = Date.parse(item.time);
   return Number.isFinite(publishedAt) && publishedAt > cutoff;
 }
 
@@ -878,6 +1150,37 @@ function normalizeReadAllBeforeData(data) {
   data.readAllBeforeByMode = {};
 }
 
+let appliedFontFamily = normalizeFontFamily(
+  document.documentElement.getAttribute?.('data-font') || fontFamilyEl?.value
+);
+let appliedFontSize = normalizeFontSize(
+  document.documentElement.getAttribute?.('data-size') || fontSizeEl?.value
+);
+let pendingTypographyRefreshFrame = 0;
+let pendingTypographyAnchor = null;
+
+function getCurrentTypographyKey() {
+  const font = normalizeFontFamily(fontFamilyEl?.value || appliedFontFamily);
+  const size = normalizeFontSize(fontSizeEl?.value || appliedFontSize);
+  return `${font}|${size}`;
+}
+
+function scheduleTypographyVirtualRefresh(preAnchor) {
+  if (preAnchor && !pendingTypographyAnchor) {
+    pendingTypographyAnchor = preAnchor;
+  }
+  if (pendingTypographyRefreshFrame) return;
+  pendingTypographyRefreshFrame = requestAnimationFrame(() => {
+    pendingTypographyRefreshFrame = 0;
+    const anchor = pendingTypographyAnchor;
+    pendingTypographyAnchor = null;
+    updateSourceTitles();
+    if (virtualListState.active && virtualListState.typographyKey !== getCurrentTypographyKey()) {
+      resetVirtualHeightsAndRefresh(anchor);
+    }
+  });
+}
+
 function applyTheme(theme) {
   theme = normalizeTheme(theme);
   document.documentElement.setAttribute('data-theme', theme);
@@ -889,18 +1192,34 @@ function applyTheme(theme) {
   };
   document.documentElement.style.background = themeBackgrounds[theme] || '#111110';
   document.documentElement.style.colorScheme = 'dark';
-  localStorage.setItem('theme', theme);
+  safeStorageSet('theme', theme);
 }
 
 function applyFontSize(size) {
+  size = normalizeFontSize(size);
+  appliedFontSize = size;
   document.documentElement.setAttribute('data-size', size);
-  localStorage.setItem('fontSize', size);
+  safeStorageSet('fontSize', size);
 }
 
 function applyFontFamily(font) {
   font = normalizeFontFamily(font);
+  appliedFontFamily = font;
   document.documentElement.setAttribute('data-font', font);
-  localStorage.setItem('fontFamily', font);
+  safeStorageSet('fontFamily', font);
+}
+
+function applyTypography(nextFont, nextSize) {
+  const font = normalizeFontFamily(nextFont);
+  const size = normalizeFontSize(nextSize);
+  const changed = font !== appliedFontFamily || size !== appliedFontSize;
+  // Capture anchor BEFORE mutating data-font / data-size so overscan reflow does not skew rects.
+  const preAnchor = changed && virtualListState.active ? getVirtualScrollAnchorImpl() : null;
+  applyFontFamily(font);
+  applyFontSize(size);
+  if (changed) {
+    scheduleTypographyVirtualRefresh(preAnchor);
+  }
 }
 
 function applyConfig(data, options = {}) {
@@ -912,11 +1231,10 @@ function applyConfig(data, options = {}) {
   themeEl.value = theme;
   applyTheme(theme);
   const font = normalizeFontFamily(data.fontFamily);
+  const size = normalizeFontSize(data.fontSize);
   fontFamilyEl.value = font;
-  applyFontFamily(font);
-  const size = data.fontSize || 'medium';
   fontSizeEl.value = size;
-  applyFontSize(size);
+  applyTypography(font, size);
   openPositionModeEl.value = normalizeOpenPositionMode(data.openPositionMode);
   const days = normalizeHistoryDays(data.historyDays);
   historyDaysEl.value = String(days);
@@ -927,21 +1245,570 @@ function applyConfig(data, options = {}) {
   if (Object.prototype.hasOwnProperty.call(data, 'configSyncState')) renderSyncState(data.configSyncState);
 }
 
+const VIRTUAL_FONT_SCALES = {
+  small: 0.92,
+  medium: 1,
+  large: 1.07,
+  xlarge: 1.15,
+  xxlarge: 1.28
+};
+
+const virtualListState = {
+  active: false,
+  entries: [],
+  showWatchTag: true,
+  heights: new Float64Array(0),
+  measured: new Uint8Array(0),
+  offsets: new Float64Array(1),
+  indexByKey: new Map(),
+  indexByUrl: new Map(),
+  mountedByKey: new Map(),
+  topSpacerEl: null,
+  bottomSpacerEl: null,
+  typographyKey: '',
+  startIndex: -1,
+  endIndex: -1,
+  resizeObserver: null,
+  measureScheduled: false
+};
+
+let virtualItemParserEl = null;
+
+function getVirtualFontScale() {
+  const size = normalizeFontSize(fontSizeEl?.value);
+  return VIRTUAL_FONT_SCALES[size] || 1;
+}
+
+function estimateVirtualItemHeight(item) {
+  const scale = getVirtualFontScale();
+  const titleLen = typeof item?.title === 'string' ? item.title.length : 0;
+  const summaryLen = typeof item?.summary === 'string' ? item.summary.length : 0;
+  const titleLines = Math.min(6, Math.max(1, Math.ceil(titleLen / 24)));
+  const summaryLines = summaryLen > 0 ? Math.min(15, Math.max(1, Math.ceil(summaryLen / 26))) : 0;
+  const baseHeight = 48 * scale;
+  const titleHeight = titleLines * 22 * scale;
+  const summaryHeight = summaryLines > 0 ? summaryLines * 22 * scale + 5 : 0;
+  return Math.max(64, Math.round(baseHeight + titleHeight + summaryHeight));
+}
+
+function buildVirtualEntryStamp(entry, showWatchTag) {
+  const item = entry.item || {};
+  return `${entry.openUrl}\x1f${entry.isWatch ? 1 : 0}\x1f${showWatchTag ? 1 : 0}\x1f${item.category || ''}\x1f${item.time || ''}\x1f${item.source || ''}\x1f${item.title || ''}\x1f${item.summary || ''}`;
+}
+
+function rebuildVirtualOffsets(fromIndex = 0) {
+  const { heights, offsets } = virtualListState;
+  const start = Math.max(0, fromIndex);
+  if (start === 0) offsets[0] = 0;
+  for (let i = start; i < heights.length; i++) {
+    offsets[i + 1] = offsets[i] + heights[i];
+  }
+}
+
+function findVirtualIndexAtOffset(y) {
+  const { offsets, entries } = virtualListState;
+  const count = entries.length;
+  if (count === 0 || y <= 0) return 0;
+  if (y >= offsets[count]) return count - 1;
+  let low = 0;
+  let high = count - 1;
+  while (low < high) {
+    const mid = (low + high) >>> 1;
+    if (offsets[mid + 1] <= y) {
+      low = mid + 1;
+    } else {
+      high = mid;
+    }
+  }
+  return low;
+}
+
+function getVirtualViewportHeight() {
+  const h = Number(historyList?.clientHeight);
+  return Number.isFinite(h) && h > 0 ? h : 562;
+}
+
+function ensureVirtualResizeObserver() {
+  if (virtualListState.resizeObserver || typeof ResizeObserver !== 'function') return virtualListState.resizeObserver;
+  try {
+    virtualListState.resizeObserver = new ResizeObserver(resizeEntries => {
+      if (!virtualListState.active || virtualListState.measureScheduled) return;
+      if (Array.isArray(resizeEntries) && resizeEntries.length > 0) {
+        let anyDelta = false;
+        for (let i = 0; i < resizeEntries.length; i++) {
+          const entry = resizeEntries[i];
+          const idx = Number(entry?.target?.dataset?.vindex);
+          if (!Number.isInteger(idx) || idx < 0 || idx >= virtualListState.entries.length) {
+            anyDelta = true;
+            break;
+          }
+          const blockSize = entry?.borderBoxSize?.[0]?.blockSize ?? entry?.contentRect?.height;
+          if (!Number.isFinite(blockSize) || blockSize <= 0 || Math.abs(Math.round(blockSize) - virtualListState.heights[idx]) >= 1) {
+            anyDelta = true;
+            break;
+          }
+        }
+        if (!anyDelta) return;
+      }
+      virtualListState.measureScheduled = true;
+      requestAnimationFrame(() => {
+        virtualListState.measureScheduled = false;
+        if (virtualListState.active && measureMountedVirtualItems()) {
+          updateHistoryScrollControls();
+          refreshUnreadNavigatorFromDom();
+        }
+      });
+    });
+  } catch (_e) {
+    virtualListState.resizeObserver = null;
+  }
+  return virtualListState.resizeObserver;
+}
+
+function disconnectVirtualResizeObserver() {
+  if (virtualListState.resizeObserver && typeof virtualListState.resizeObserver.disconnect === 'function') {
+    virtualListState.resizeObserver.disconnect();
+  }
+}
+
+function ensureVirtualSpacers() {
+  let { topSpacerEl, bottomSpacerEl } = virtualListState;
+  const connected = topSpacerEl && bottomSpacerEl &&
+    topSpacerEl.parentNode === historyList &&
+    bottomSpacerEl.parentNode === historyList;
+  if (connected) return;
+  disconnectVirtualResizeObserver();
+  virtualListState.mountedByKey.clear();
+  historyList.innerHTML = '';
+  topSpacerEl = document.createElement('div');
+  topSpacerEl.className = 'virtual-spacer';
+  topSpacerEl.dataset.spacer = 'top';
+  bottomSpacerEl = document.createElement('div');
+  bottomSpacerEl.className = 'virtual-spacer';
+  bottomSpacerEl.dataset.spacer = 'bottom';
+  historyList.appendChild(topSpacerEl);
+  historyList.appendChild(bottomSpacerEl);
+  virtualListState.topSpacerEl = topSpacerEl;
+  virtualListState.bottomSpacerEl = bottomSpacerEl;
+}
+
+function createVirtualItemElement(entry, index, count, showWatchTag) {
+  const html = renderItemHtml(entry.item, entry.isUnread, {
+    watchPinned: entry.watchPinned,
+    isWatch: entry.isWatch,
+    showWatchTag,
+    stateKey: entry.key,
+    openUrl: entry.openUrl,
+    timeMs: entry.timeMs,
+    virtualIndex: index,
+    isLastItem: index === count - 1
+  });
+  if (!virtualItemParserEl) virtualItemParserEl = document.createElement('div');
+  virtualItemParserEl.innerHTML = html;
+  const el = virtualItemParserEl.firstElementChild;
+  if (el && typeof el.remove === 'function') el.remove();
+  return el;
+}
+
+function syncReusedVirtualElement(el, entry, index, count) {
+  if (!el) return;
+  if (el.dataset) {
+    const nextIndex = String(index);
+    if (el.dataset.vindex !== nextIndex) el.dataset.vindex = nextIndex;
+    if (entry.watchPinned) {
+      if (el.dataset.watchPinned !== 'true') el.dataset.watchPinned = 'true';
+    } else if (el.dataset.watchPinned !== undefined) {
+      delete el.dataset.watchPinned;
+    }
+  }
+  if (el.classList) {
+    el.classList.toggle('is-last-item', index === count - 1);
+    el.classList.toggle('unread', entry.isUnread);
+    el.classList.toggle('read', !entry.isUnread);
+  }
+}
+
+function measureMountedVirtualItems() {
+  if (!virtualListState.active) return false;
+  const mounted = historyList.querySelectorAll('.item[data-vindex]');
+  if (!mounted || mounted.length === 0) return false;
+  const { heights, measured, offsets, entries } = virtualListState;
+  const scrollTop = Math.max(Number(historyList.scrollTop) || 0, 0);
+  const firstVisible = findVirtualIndexAtOffset(scrollTop);
+  let minChanged = entries.length;
+  let scrollDelta = 0;
+
+  for (let i = 0; i < mounted.length; i++) {
+    const el = mounted[i];
+    const idx = Number(el?.dataset?.vindex);
+    if (!Number.isInteger(idx) || idx < 0 || idx >= entries.length) continue;
+    const rect = typeof el.getBoundingClientRect === 'function' ? el.getBoundingClientRect() : null;
+    const rawHeight = rect && Number.isFinite(rect.height) && rect.height > 0
+      ? rect.height
+      : (Number.isFinite(el.offsetHeight) && el.offsetHeight > 0 ? el.offsetHeight : 0);
+    if (rawHeight <= 0) continue;
+    const nextHeight = Math.round(rawHeight);
+    if (Math.abs(nextHeight - heights[idx]) >= 1) {
+      if (idx < firstVisible) scrollDelta += nextHeight - heights[idx];
+      heights[idx] = nextHeight;
+      if (idx < minChanged) minChanged = idx;
+    }
+    measured[idx] = 1;
+  }
+
+  if (minChanged >= entries.length) return false;
+  rebuildVirtualOffsets(minChanged);
+  const topSpacer = virtualListState.topSpacerEl || historyList.querySelector('.virtual-spacer[data-spacer="top"]');
+  const bottomSpacer = virtualListState.bottomSpacerEl || historyList.querySelector('.virtual-spacer[data-spacer="bottom"]');
+  const totalHeight = offsets[entries.length];
+  if (topSpacer?.style) topSpacer.style.height = `${Math.round(offsets[virtualListState.startIndex])}px`;
+  if (bottomSpacer?.style) bottomSpacer.style.height = `${Math.round(Math.max(totalHeight - offsets[virtualListState.endIndex], 0))}px`;
+  if (scrollDelta !== 0) {
+    historyList.scrollTop = Math.max(scrollTop + scrollDelta, 0);
+  }
+  cachedHistoryScrollHeight = totalHeight;
+  return true;
+}
+
+function renderVirtualSlice(force = false) {
+  if (!virtualListState.active) return false;
+  const { entries, offsets, showWatchTag } = virtualListState;
+  const count = entries.length;
+  if (count === 0) return false;
+  const scrollTop = Math.max(Number(historyList.scrollTop) || 0, 0);
+  const viewportHeight = getVirtualViewportHeight();
+  const firstVisible = findVirtualIndexAtOffset(scrollTop);
+  const lastVisible = findVirtualIndexAtOffset(scrollTop + viewportHeight);
+  const nextStart = Math.max(0, firstVisible - VIRTUAL_OVERSCAN_ITEMS);
+  const nextEnd = Math.min(count, lastVisible + 1 + VIRTUAL_OVERSCAN_ITEMS);
+
+  const spacersConnected = virtualListState.topSpacerEl?.parentNode === historyList &&
+    virtualListState.bottomSpacerEl?.parentNode === historyList;
+  if (!force && spacersConnected && nextStart === virtualListState.startIndex && nextEnd === virtualListState.endIndex) {
+    return false;
+  }
+
+  ensureVirtualSpacers();
+  const { topSpacerEl, bottomSpacerEl, mountedByKey } = virtualListState;
+  const observer = ensureVirtualResizeObserver();
+  const nextNodes = new Array(nextEnd - nextStart);
+  const nextMountedByKey = new Map();
+  const keepSet = new Set();
+  const newlyMounted = [];
+
+  for (let i = nextStart; i < nextEnd; i++) {
+    const entry = entries[i];
+    const existing = mountedByKey.get(entry.domKey);
+    let el;
+    if (existing && existing.parentNode === historyList && existing._virtualStamp === entry.contentStamp) {
+      el = existing;
+      syncReusedVirtualElement(el, entry, i, count);
+    } else {
+      el = createVirtualItemElement(entry, i, count, showWatchTag);
+      if (el) el._virtualStamp = entry.contentStamp;
+      newlyMounted.push(el);
+    }
+    nextNodes[i - nextStart] = el;
+    nextMountedByKey.set(entry.domKey, el);
+    keepSet.add(el);
+  }
+
+  mountedByKey.forEach(oldEl => {
+    if (keepSet.has(oldEl)) return;
+    if (observer && typeof observer.unobserve === 'function') {
+      try { observer.unobserve(oldEl); } catch (_e) {}
+    }
+    if (oldEl && oldEl.parentNode === historyList) {
+      historyList.removeChild(oldEl);
+    }
+  });
+
+  let anchor = bottomSpacerEl;
+  for (let k = nextNodes.length - 1; k >= 0; k--) {
+    const node = nextNodes[k];
+    if (!node) continue;
+    if (node.parentNode !== historyList || node.nextSibling !== anchor) {
+      historyList.insertBefore(node, anchor);
+    }
+    anchor = node;
+  }
+
+  const topHeight = Math.round(offsets[nextStart]);
+  const bottomHeight = Math.round(Math.max(offsets[count] - offsets[nextEnd], 0));
+  topSpacerEl.style.height = `${topHeight}px`;
+  bottomSpacerEl.style.height = `${bottomHeight}px`;
+
+  virtualListState.mountedByKey = nextMountedByKey;
+  virtualListState.startIndex = nextStart;
+  virtualListState.endIndex = nextEnd;
+  cachedHistoryScrollHeight = offsets[count];
+  measureMountedVirtualItems();
+
+  if (observer && newlyMounted.length > 0) {
+    for (let i = 0; i < newlyMounted.length; i++) {
+      const el = newlyMounted[i];
+      if (el && typeof el.nodeType === 'number') {
+        try { observer.observe(el); } catch (_e) {}
+      }
+    }
+  }
+  return true;
+}
+
+function scrollToVirtualIndex(targetIdx, desiredTopOffset = 6, options = {}) {
+  const { offsets } = virtualListState;
+  const setScrollTop = value => {
+    const clamped = Math.max(value, 0);
+    if (options.useScrollTo && typeof historyList.scrollTo === 'function') {
+      historyList.scrollTo({ top: clamped, behavior: 'auto' });
+    } else {
+      historyList.scrollTop = clamped;
+    }
+  };
+  const estimatedTop = Math.max(offsets[targetIdx] - desiredTopOffset, 0);
+  setScrollTop(estimatedTop);
+  renderVirtualSlice(true);
+  for (let pass = 0; pass < 2; pass++) {
+    const mounted = historyList.querySelector(`.item[data-vindex="${targetIdx}"]`);
+    if (!mounted || typeof mounted.getBoundingClientRect !== 'function') break;
+    const listTop = historyList.getBoundingClientRect().top;
+    const currentOffset = mounted.getBoundingClientRect().top - listTop;
+    const targetTop = Math.max(historyList.scrollTop + currentOffset - desiredTopOffset, 0);
+    if (Math.abs(targetTop - historyList.scrollTop) < 1) break;
+    const beforeTop = historyList.scrollTop;
+    setScrollTop(targetTop);
+    if (Math.abs(historyList.scrollTop - beforeTop) < 1) break;
+    renderVirtualSlice(false);
+  }
+  return historyList.querySelector(`.item[data-vindex="${targetIdx}"]`);
+}
+
+function getVirtualScrollAnchorImpl() {
+  if (!virtualListState.active || virtualListState.entries.length === 0) return null;
+  const scrollTop = Math.max(Number(historyList.scrollTop) || 0, 0);
+  const idx = findVirtualIndexAtOffset(scrollTop);
+  const entry = virtualListState.entries[idx];
+  if (!entry) return null;
+  let offsetTop = virtualListState.offsets[idx] - scrollTop;
+  const mounted = historyList.querySelector(`.item[data-vindex="${idx}"]`);
+  if (mounted && typeof mounted.getBoundingClientRect === 'function') {
+    const listTop = historyList.getBoundingClientRect().top;
+    offsetTop = mounted.getBoundingClientRect().top - listTop;
+  }
+  const anchorWasUnreadWatch = entry.isUnread && entry.isWatch;
+  return {
+    scrollTop,
+    anchorKey: entry.key || '',
+    anchorUrl: entry.openUrl || '',
+    offsetTop,
+    ...(anchorWasUnreadWatch ? { anchorWasUnreadWatch: true } : {}),
+    ...(entry.watchPinned ? { anchorWasPinnedWatch: true } : {})
+  };
+}
+
+function restoreVirtualScrollAnchorImpl(anchor, options = {}) {
+  if (!virtualListState.active || !anchor) return false;
+  const fallbackScrollTop = Number.isFinite(anchor.scrollTop) ? Math.max(anchor.scrollTop, 0) : 0;
+  const maxJump = Number.isFinite(options.maxJump) ? Math.max(options.maxJump, 0) : Infinity;
+  let idx = -1;
+  if (anchor.anchorKey && virtualListState.indexByKey.has(anchor.anchorKey)) {
+    idx = virtualListState.indexByKey.get(anchor.anchorKey);
+  } else if (!anchor.anchorKey && anchor.anchorUrl && virtualListState.indexByUrl.has(anchor.anchorUrl)) {
+    idx = virtualListState.indexByUrl.get(anchor.anchorUrl);
+  }
+  if (idx < 0 || (!anchor.anchorKey && !anchor.anchorUrl)) {
+    historyList.scrollTop = fallbackScrollTop;
+    renderVirtualSlice(true);
+    return false;
+  }
+
+  const entry = virtualListState.entries[idx];
+  if ((anchor.anchorWasUnreadWatch && !entry.isUnread) ||
+      (anchor.anchorWasPinnedWatch && !entry.watchPinned)) {
+    historyList.scrollTop = fallbackScrollTop;
+    renderVirtualSlice(true);
+    return false;
+  }
+
+  const desiredOffset = Number.isFinite(anchor.offsetTop) ? anchor.offsetTop : 0;
+  const targetScrollTop = Math.max(virtualListState.offsets[idx] - desiredOffset, 0);
+  if (Math.abs(targetScrollTop - fallbackScrollTop) > maxJump) {
+    historyList.scrollTop = fallbackScrollTop;
+    renderVirtualSlice(true);
+    return false;
+  }
+
+  historyList.scrollTop = targetScrollTop;
+  renderVirtualSlice(true);
+  for (let pass = 0; pass < 2; pass++) {
+    const mounted = historyList.querySelector(`.item[data-vindex="${idx}"]`);
+    if (!mounted || typeof mounted.getBoundingClientRect !== 'function') break;
+    const listTop = historyList.getBoundingClientRect().top;
+    const currentOffset = mounted.getBoundingClientRect().top - listTop;
+    const refined = Math.max(historyList.scrollTop + currentOffset - desiredOffset, 0);
+    if (Math.abs(refined - historyList.scrollTop) < 1 || Math.abs(refined - fallbackScrollTop) > maxJump) break;
+    const beforeTop = historyList.scrollTop;
+    historyList.scrollTop = refined;
+    if (Math.abs(historyList.scrollTop - beforeTop) < 1) break;
+    renderVirtualSlice(false);
+  }
+  return true;
+}
+
+function activateVirtualList(entries, { showWatchTag, deferMount = false }) {
+  const nextTypographyKey = getCurrentTypographyKey();
+  const canReuseHeights = virtualListState.active &&
+    virtualListState.typographyKey === nextTypographyKey &&
+    virtualListState.entries.length > 0;
+  const prevHeightsByKey = new Map();
+  if (canReuseHeights) {
+    for (let i = 0; i < virtualListState.entries.length; i++) {
+      if (virtualListState.measured[i] === 1 && virtualListState.entries[i].key) {
+        prevHeightsByKey.set(virtualListState.entries[i].key, virtualListState.heights[i]);
+      }
+    }
+  }
+  const count = entries.length;
+  const heights = new Float64Array(count);
+  const measured = new Uint8Array(count);
+  const indexByKey = new Map();
+  const indexByUrl = new Map();
+  const seenDomKeys = new Set();
+  for (let i = 0; i < count; i++) {
+    const entry = entries[i];
+    if (entry.key && !indexByKey.has(entry.key)) indexByKey.set(entry.key, i);
+    if (entry.openUrl && !indexByUrl.has(entry.openUrl)) indexByUrl.set(entry.openUrl, i);
+    if (entry.key && !seenDomKeys.has(entry.key)) {
+      entry.domKey = entry.key;
+      seenDomKeys.add(entry.key);
+    } else {
+      entry.domKey = `__idx_${i}`;
+    }
+    entry.contentStamp = buildVirtualEntryStamp(entry, showWatchTag);
+    const cachedHeight = entry.key ? prevHeightsByKey.get(entry.key) : undefined;
+    if (cachedHeight !== undefined) {
+      heights[i] = cachedHeight;
+      measured[i] = 1;
+    } else {
+      heights[i] = estimateVirtualItemHeight(entry.item);
+    }
+  }
+  virtualListState.active = true;
+  virtualListState.entries = entries;
+  virtualListState.showWatchTag = showWatchTag;
+  virtualListState.heights = heights;
+  virtualListState.measured = measured;
+  virtualListState.offsets = new Float64Array(count + 1);
+  virtualListState.indexByKey = indexByKey;
+  virtualListState.indexByUrl = indexByUrl;
+  virtualListState.typographyKey = nextTypographyKey;
+  virtualListState.startIndex = -1;
+  virtualListState.endIndex = -1;
+  rebuildVirtualOffsets(0);
+  historyList.getVirtualScrollAnchor = getVirtualScrollAnchorImpl;
+  historyList.restoreVirtualScrollAnchor = restoreVirtualScrollAnchorImpl;
+  if (deferMount) {
+    // Ensure the container scrollHeight covers the new virtual total before applyRenderPosition
+    // sets scrollTop, otherwise browsers clamp scrollTop to the shorter pre-virtual height.
+    const totalEstimated = Math.round(virtualListState.offsets[count]);
+    const spacersConnected = virtualListState.topSpacerEl?.parentNode === historyList &&
+      virtualListState.bottomSpacerEl?.parentNode === historyList;
+    if (!spacersConnected) {
+      ensureVirtualSpacers();
+      virtualListState.topSpacerEl.style.height = '0px';
+      virtualListState.bottomSpacerEl.style.height = `${totalEstimated}px`;
+    } else if ((historyList.scrollHeight || 0) < totalEstimated) {
+      const currentBottom = parseFloat(virtualListState.bottomSpacerEl.style.height) || 0;
+      virtualListState.bottomSpacerEl.style.height = `${Math.round(currentBottom + (totalEstimated - (historyList.scrollHeight || 0)))}px`;
+    }
+    cachedHistoryScrollHeight = totalEstimated;
+  } else {
+    renderVirtualSlice(true);
+  }
+}
+
+function deactivateVirtualList() {
+  disconnectVirtualResizeObserver();
+  virtualListState.active = false;
+  virtualListState.entries = [];
+  virtualListState.heights = new Float64Array(0);
+  virtualListState.measured = new Uint8Array(0);
+  virtualListState.offsets = new Float64Array(1);
+  virtualListState.indexByKey.clear();
+  virtualListState.indexByUrl.clear();
+  virtualListState.mountedByKey.clear();
+  virtualListState.topSpacerEl = null;
+  virtualListState.bottomSpacerEl = null;
+  virtualListState.typographyKey = '';
+  virtualListState.startIndex = -1;
+  virtualListState.endIndex = -1;
+  historyList.getVirtualScrollAnchor = null;
+  historyList.restoreVirtualScrollAnchor = null;
+}
+
+function resetVirtualHeightsAndRefresh(preAnchor = null) {
+  if (!virtualListState.active) return;
+  const anchor = preAnchor || getVirtualScrollAnchorImpl();
+  const { entries, heights, measured } = virtualListState;
+  for (let i = 0; i < entries.length; i++) {
+    heights[i] = estimateVirtualItemHeight(entries[i].item);
+    measured[i] = 0;
+  }
+  virtualListState.typographyKey = getCurrentTypographyKey();
+  rebuildVirtualOffsets(0);
+  if (anchor && (anchor.anchorKey || anchor.anchorUrl)) {
+    restoreVirtualScrollAnchorImpl(anchor);
+  } else {
+    renderVirtualSlice(true);
+  }
+  refreshUnreadNavigatorFromDom();
+  updateHistoryScrollControls();
+}
+
+function hasAnyUnreadItem() {
+  if (virtualListState.active) {
+    return virtualListState.entries.some(entry => entry.isUnread);
+  }
+  if (typeof historyList.querySelector === 'function') {
+    return Boolean(historyList.querySelector('.item.unread'));
+  }
+  return historyList.querySelectorAll('.item.unread').length > 0;
+}
+
 function applyRenderPosition(data, options = {}) {
   if (options.scrollAnchor) {
     restoreScrollAnchor(historyList, options.scrollAnchor);
     return;
   }
-  if (options.applyInitialPosition === true) applyInitialPosition(data);
+  if (options.applyInitialPosition === true) applyInitialPosition(data, options);
+}
+
+function computeReadDigest(readAllBefore, readIdSet, unreadTotal, unreadBoundaryKey) {
+  let hash = 0x811c9dc5;
+  const mix = text => {
+    const s = String(text || '');
+    for (let i = 0; i < s.length; i++) {
+      hash ^= s.charCodeAt(i);
+      hash = Math.imul(hash, 0x01000193);
+    }
+    hash ^= 0x1f;
+    hash = Math.imul(hash, 0x01000193);
+  };
+  mix(readAllBefore);
+  mix(readIdSet.size);
+  mix(unreadTotal);
+  mix(unreadBoundaryKey);
+  return (hash >>> 0).toString(36);
 }
 
 function renderHistory(data, options = {}) {
   const skipUnchanged = options.skipUnchanged !== false;
   const rawHistory = projectHistory(data.history || [], data.feedMode);
-  const readIds = data.readIds || [];
+  const readIds = Array.isArray(data.readIds) ? data.readIds : [];
   const readAllBefore = getReadAllBefore(data);
   const historyDays = normalizeHistoryDays(data.historyDays);
   const watchRules = normalizeWatchRules(data.watchRules || []);
+  const activeWatchRuleIds = getActiveWatchRuleIdSet(watchRules);
   const watchOnly = data.watchOnly === true;
   renderedWatchOnly = watchOnly;
   const markAllReadLabel = watchOnly ? '特关全部已读' : '全部已读';
@@ -950,21 +1817,33 @@ function renderHistory(data, options = {}) {
 
   const readIdSet = new Set(readIds);
   cachedReadIds = readIdSet;
-  const readAllBeforeTime = readAllBefore ? new Date(readAllBefore).getTime() : 0;
+  const readAllBeforeTime = readAllBefore ? Date.parse(readAllBefore) : 0;
 
   const cutoff = Date.now() - historyDays * 24 * 60 * 60 * 1000;
   const windowHistory = rawHistory.filter(i => isWithinDisplayWindow(i, cutoff));
   // 只看特关：与后台角标、通知一致，只保留匹配启用中特关规则的条目。
   const history = watchOnly
-    ? windowHistory.filter(item => hasActiveWatchRuleMatch(item, watchRules))
+    ? windowHistory.filter(item => hasActiveWatchRuleMatch(item, activeWatchRuleIds))
     : windowHistory;
-  const signature = (watchOnly ? 'watch-only|' : '') + buildHistoryRenderSignature(
-    history,
-    historyDays,
-    watchRules,
-    item => isReadFast(item, readIdSet, readAllBeforeTime)
-  );
-  logPerf('render-start', { items: history.length, cached: signature === lastRenderSignature });
+
+  // Single-pass metadata computation: avoid repeated Date parsing, alias array allocation, and Set rebuilds.
+  const metaByItem = new Map();
+  let unread = 0;
+  let firstUnreadKey = '';
+  let lastUnreadKey = '';
+  for (let i = 0; i < history.length; i++) {
+    const item = history[i];
+    const key = getItemStateKey(item);
+    const timeMs = getItemTime(item);
+    const isRead = isReadFast(item, readIdSet, readAllBeforeTime, timeMs);
+    const isWatch = watchOnly ? true : hasActiveWatchRuleMatch(item, activeWatchRuleIds);
+    metaByItem.set(item, { key, timeMs, isRead, isWatch });
+    if (!isRead) {
+      unread++;
+      if (!firstUnreadKey) firstUnreadKey = key;
+      lastUnreadKey = key;
+    }
+  }
 
   // Seed the session watch-pin tracker before the skip-unchanged guard. When a
   // later storage read has the same signature, currently-unread watch keys still
@@ -972,13 +1851,30 @@ function renderHistory(data, options = {}) {
   const pinnedWatch = sortWatchItemsByRulePriority(sessionWatchPinTracker
     .getPinnedItems(
       history,
-      item => !isReadFast(item, readIdSet, readAllBeforeTime),
-      getItemStateKey,
+      item => !metaByItem.get(item)?.isRead,
+      item => metaByItem.get(item)?.key || getItemStateKey(item),
       {
         persistUnread: options.persistWatchPins !== false,
-        isWatchMatch: item => hasActiveWatchRuleMatch(item, watchRules)
+        isWatchMatch: item => metaByItem.get(item)?.isWatch === true
       }
-    ), watchRules, getItemTime);
+    ), watchRules, item => metaByItem.get(item)?.timeMs ?? getItemTime(item));
+
+  const pinnedKeys = new Set(pinnedWatch.map(item => metaByItem.get(item)?.key || getItemStateKey(item)));
+  const useRevisionSignature = Number.isInteger(data.historyRevision);
+  const signature = (watchOnly ? 'watch-only|' : '') + buildHistoryRenderSignature(
+    history,
+    historyDays,
+    watchRules,
+    item => metaByItem.get(item)?.isRead === true,
+    useRevisionSignature ? {
+      historyRevision: data.historyRevision,
+      feedMode: normalizeFeedMode(data.feedMode),
+      watchOnly,
+      readDigest: computeReadDigest(readAllBefore, readIdSet, unread, `${firstUnreadKey}|${lastUnreadKey}`),
+      pinnedKeys: [...pinnedKeys]
+    } : null
+  );
+  logPerf('render-start', { items: history.length, cached: signature === lastRenderSignature });
 
   if (skipUnchanged && signature === lastRenderSignature) {
     applyRenderPosition(data, options);
@@ -989,6 +1885,7 @@ function renderHistory(data, options = {}) {
   }
 
   if (history.length === 0) {
+    deactivateVirtualList();
     let tip;
     if (watchOnly) {
       tip = watchRules.some(rule => rule.enabled)
@@ -1012,7 +1909,6 @@ function renderHistory(data, options = {}) {
     return;
   }
 
-  const unread = history.filter(i => !isReadFast(i, readIdSet, readAllBeforeTime)).length;
   if (unread > 0) {
     markAllReadBtn.classList.add('visible');
   } else if (!markAllReadBtn.classList.contains('is-confirmed')) {
@@ -1020,51 +1916,120 @@ function renderHistory(data, options = {}) {
     markAllReadBtn.classList.remove('visible');
   }
 
-  const pinnedKeys = new Set(pinnedWatch.map(item => getItemStateKey(item)));
-  const displayHistory = [...pinnedWatch, ...history.filter(item => !pinnedKeys.has(getItemStateKey(item)))];
+  const displayEntries = [];
+  for (let i = 0; i < pinnedWatch.length; i++) {
+    const item = pinnedWatch[i];
+    const meta = metaByItem.get(item);
+    displayEntries.push({
+      item,
+      key: meta.key,
+      openUrl: getItemOpenUrl(item),
+      isUnread: !meta.isRead,
+      isWatch: true,
+      watchPinned: true,
+      timeMs: meta.timeMs
+    });
+  }
+  for (let i = 0; i < history.length; i++) {
+    const item = history[i];
+    const meta = metaByItem.get(item);
+    if (pinnedKeys.has(meta.key)) continue;
+    displayEntries.push({
+      item,
+      key: meta.key,
+      openUrl: getItemOpenUrl(item),
+      isUnread: !meta.isRead,
+      isWatch: meta.isWatch,
+      watchPinned: false,
+      timeMs: meta.timeMs
+    });
+  }
 
-  let html = '';
-  pinnedWatch.forEach(item => {
-    html += renderItemHtml(item, !isReadFast(item, readIdSet, readAllBeforeTime), { watchPinned: true, isWatch: true, showWatchTag: !watchOnly });
-  });
+  if (displayEntries.length > VIRTUAL_LIST_THRESHOLD) {
+    activateVirtualList(displayEntries, { showWatchTag: !watchOnly, deferMount: true });
+  } else {
+    deactivateVirtualList();
+    const htmlParts = new Array(displayEntries.length);
+    for (let i = 0; i < displayEntries.length; i++) {
+      const entry = displayEntries[i];
+      htmlParts[i] = renderItemHtml(entry.item, entry.isUnread, {
+        watchPinned: entry.watchPinned,
+        isWatch: entry.isWatch,
+        showWatchTag: !watchOnly,
+        stateKey: entry.key,
+        openUrl: entry.openUrl,
+        timeMs: entry.timeMs
+      });
+    }
+    historyList.innerHTML = htmlParts.join('');
+  }
 
-  displayHistory.filter(item => !pinnedKeys.has(getItemStateKey(item))).forEach(item => {
-    const isUnread = !isReadFast(item, cachedReadIds, readAllBeforeTime);
-    html += renderItemHtml(item, isUnread, { isWatch: hasActiveWatchRuleMatch(item, watchRules), showWatchTag: !watchOnly });
-  });
-
-  historyList.innerHTML = html;
   applyRenderPosition(data, options);
+  if (virtualListState.active && virtualListState.startIndex < 0) {
+    renderVirtualSlice(true);
+  }
   refreshUnreadNavigatorFromDom();
   updateHistoryScrollControls();
-  updateSourceTitles();
   lastRenderSignature = signature;
-  logPerf('render-end', { items: history.length, unread });
+  logPerf('render-end', { items: history.length, unread, virtual: virtualListState.active });
 }
 
 // 仅当来源在元信息行内被省略（overflow）时，才附加原生 title 悬浮展示完整来源；
-// 未截断的来源不设 title，避免与可见文本重复弹出提示。
+// 未截断的来源不设 title，避免与可见文本重复弹出提示。按需在悬浮/聚焦时 O(1) 检测，避免全量回流。
+function updateSourceTitle(el) {
+  if (!el || typeof el.scrollWidth !== 'number' || typeof el.clientWidth !== 'number'
+      || typeof el.setAttribute !== 'function' || typeof el.removeAttribute !== 'function') {
+    return;
+  }
+  // 亚像素渲染下 scrollWidth 可能比 clientWidth 大 1px，留容差避免误判。
+  if (el.scrollWidth > el.clientWidth + 1) {
+    el.setAttribute('title', el.textContent);
+  } else {
+    el.removeAttribute('title');
+  }
+}
+
 function updateSourceTitles() {
-  const sources = historyList.querySelectorAll('.item-source');
+  const sources = historyList.querySelectorAll('.item-source[title]');
   sources.forEach(el => {
-    // 元素需具备几何测量与属性 API 才处理；非常规 DOM（测试 mock）下安全跳过。
-    if (!el || typeof el.scrollWidth !== 'number' || typeof el.clientWidth !== 'number'
-        || typeof el.setAttribute !== 'function' || typeof el.removeAttribute !== 'function') {
-      return;
-    }
-    // 亚像素渲染下 scrollWidth 可能比 clientWidth 大 1px，留容差避免误判。
-    if (el.scrollWidth > el.clientWidth + 1) {
-      el.setAttribute('title', el.textContent);
-    } else {
+    if (el && typeof el.removeAttribute === 'function') {
       el.removeAttribute('title');
     }
   });
 }
 
+function handleSourceTitleHover(event) {
+  const target = event?.target;
+  let sourceEl = target?.closest?.('.item-source') || null;
+  if (!sourceEl) {
+    const itemEl = target?.closest?.('.item');
+    if (itemEl && (event?.type === 'focusin' || target === itemEl)) {
+      sourceEl = itemEl.querySelector?.('.item-source') || null;
+    }
+  }
+  if (sourceEl) updateSourceTitle(sourceEl);
+}
+
+historyList.addEventListener('mouseover', handleSourceTitleHover, { passive: true });
+historyList.addEventListener('focusin', handleSourceTitleHover, { passive: true });
+
+function getItemOffsetTop(item) {
+  if (!item) return 0;
+  if (item.offsetParent === historyList) return Number(item.offsetTop) || 0;
+  return Number(item.offsetTop) - Number(historyList.offsetTop || 0);
+}
+
 function scrollToFirstUnread() {
+  if (virtualListState.active) {
+    const idx = virtualListState.entries.findIndex(entry => entry.isUnread);
+    if (idx < 0) return;
+    scrollToVirtualIndex(idx, 6);
+    refreshUnreadNavigatorFromDom();
+    return;
+  }
   const firstUnread = historyList.querySelector('.item.unread');
   if (!firstUnread) return;
-  historyList.scrollTop = Math.max(firstUnread.offsetTop - historyList.offsetTop - 6, 0);
+  historyList.scrollTop = Math.max(getItemOffsetTop(firstUnread) - 6, 0);
 }
 
 function updateUnreadNavigator(count, hasVisibleUnread = false) {
@@ -1078,15 +2043,44 @@ function updateUnreadNavigator(count, hasVisibleUnread = false) {
   jumpToUnreadBtn.setAttribute('aria-label', '跳到未读');
 }
 
-function isHistoryItemVisible(item) {
-  const listRect = historyList.getBoundingClientRect();
-  const rect = item.getBoundingClientRect();
-  return rect.bottom > listRect.top && rect.top < listRect.bottom;
+function hasVisibleUnreadInList(unreadItems, listRect) {
+  let low = 0;
+  let high = unreadItems.length - 1;
+  while (low <= high) {
+    const mid = (low + high) >>> 1;
+    const rect = unreadItems[mid].getBoundingClientRect();
+    if (rect.bottom <= listRect.top) {
+      low = mid + 1;
+    } else if (rect.top >= listRect.bottom) {
+      high = mid - 1;
+    } else {
+      return true;
+    }
+  }
+  return false;
 }
 
 function refreshUnreadNavigatorFromDom() {
+  if (virtualListState.active) {
+    const { entries, offsets } = virtualListState;
+    const scrollTop = Math.max(Number(historyList.scrollTop) || 0, 0);
+    const viewportBottom = scrollTop + getVirtualViewportHeight();
+    let unreadTotal = 0;
+    let hasVisibleUnread = false;
+    for (let i = 0; i < entries.length; i++) {
+      if (!entries[i].isUnread) continue;
+      unreadTotal++;
+      if (!hasVisibleUnread && offsets[i + 1] > scrollTop && offsets[i] < viewportBottom) {
+        hasVisibleUnread = true;
+      }
+    }
+    updateUnreadNavigator(unreadTotal, hasVisibleUnread);
+    updateBrandUnreadState({ length: unreadTotal });
+    return;
+  }
   const unreadItems = Array.from(historyList.querySelectorAll('.item.unread'));
-  updateUnreadNavigator(unreadItems.length, unreadItems.some(isHistoryItemVisible));
+  const hasVisibleUnread = unreadItems.length > 0 && hasVisibleUnreadInList(unreadItems, historyList.getBoundingClientRect());
+  updateUnreadNavigator(unreadItems.length, hasVisibleUnread);
   updateBrandUnreadState(unreadItems);
 }
 
@@ -1128,32 +2122,83 @@ function updateBrandUnreadState(unreadItems) {
     cancelBrandDotStop();
     brandLink.classList.remove('has-unread');
   };
-  brandDotStopping = { dot, breath, onRest };
+  const fallbackTimer = setTimeout(onRest, BRAND_DOT_STOP_MAX_MS + 100);
+  brandDotStopping = { dot, breath, onRest, fallbackTimer };
   dot.addEventListener('animationiteration', onRest);
 }
 
 function cancelBrandDotStop() {
   if (!brandDotStopping) return;
-  const { dot, breath, onRest } = brandDotStopping;
+  const { dot, breath, onRest, fallbackTimer } = brandDotStopping;
   brandDotStopping = null;
+  if (fallbackTimer) clearTimeout(fallbackTimer);
   dot.removeEventListener('animationiteration', onRest);
   breath.updatePlaybackRate(1);
 }
 
 function jumpToUnread() {
+  if (virtualListState.active) {
+    const { entries, offsets } = virtualListState;
+    const scrollTop = Math.max(Number(historyList.scrollTop) || 0, 0);
+    const viewportBottom = scrollTop + getVirtualViewportHeight();
+    let firstUnreadIdx = -1;
+    let nextUnreadIdx = -1;
+    for (let i = 0; i < entries.length; i++) {
+      if (!entries[i].isUnread) continue;
+      if (firstUnreadIdx < 0) firstUnreadIdx = i;
+      if (offsets[i + 1] > scrollTop && offsets[i] < viewportBottom) {
+        refreshUnreadNavigatorFromDom();
+        return null;
+      }
+      if (nextUnreadIdx < 0 && offsets[i] >= viewportBottom) {
+        nextUnreadIdx = i;
+      }
+    }
+    if (firstUnreadIdx < 0) {
+      updateUnreadNavigator(0);
+      return null;
+    }
+    const targetIdx = nextUnreadIdx >= 0 ? nextUnreadIdx : firstUnreadIdx;
+    const targetEl = scrollToVirtualIndex(targetIdx, 6, { useScrollTo: true });
+    refreshUnreadNavigatorFromDom();
+    if (targetEl) {
+      historyList.querySelectorAll('.item.is-jump-target').forEach(item => item.classList.remove('is-jump-target'));
+      targetEl.classList.add('is-jump-target');
+      if (typeof targetEl.focus === 'function') targetEl.focus({ preventScroll: true });
+      if (unreadJumpTimer) clearTimeout(unreadJumpTimer);
+      unreadJumpTimer = setTimeout(() => {
+        targetEl.classList.remove('is-jump-target');
+        unreadJumpTimer = 0;
+      }, 750);
+    }
+    const entry = entries[targetIdx];
+    return entry.key || entry.openUrl || null;
+  }
+
   const unreadItems = Array.from(historyList.querySelectorAll('.item.unread'));
   if (unreadItems.length === 0) {
     updateUnreadNavigator(0);
     return null;
   }
-  if (unreadItems.some(isHistoryItemVisible)) {
+  const listRect = historyList.getBoundingClientRect();
+  if (hasVisibleUnreadInList(unreadItems, listRect)) {
     refreshUnreadNavigatorFromDom();
     return null;
   }
-  const getItemTop = item => Number(item.offsetTop) - Number(historyList.offsetTop || 0);
-  const listRect = historyList.getBoundingClientRect();
-  const next = unreadItems.find(item => item.getBoundingClientRect().top >= listRect.bottom) || unreadItems[0];
-  const targetTop = Math.max(getItemTop(next) - 6, 0);
+  let low = 0;
+  let high = unreadItems.length - 1;
+  let foundIdx = -1;
+  while (low <= high) {
+    const mid = (low + high) >>> 1;
+    if (unreadItems[mid].getBoundingClientRect().top >= listRect.bottom) {
+      foundIdx = mid;
+      high = mid - 1;
+    } else {
+      low = mid + 1;
+    }
+  }
+  const next = foundIdx >= 0 ? unreadItems[foundIdx] : unreadItems[0];
+  const targetTop = Math.max(getItemOffsetTop(next) - 6, 0);
   if (typeof historyList.scrollTo === 'function') {
     historyList.scrollTo({ top: targetTop, behavior: 'auto' });
   } else {
@@ -1181,7 +2226,7 @@ function cacheLoadedPopupData(data) {
     feedMode,
     theme: data.theme,
     fontFamily: normalizeFontFamily(data.fontFamily),
-    fontSize: data.fontSize,
+    fontSize: normalizeFontSize(data.fontSize),
     openPositionMode: normalizeOpenPositionMode(data.openPositionMode),
     historyDays: data.historyDays,
     history: projectHistory(data.history || [], feedMode),
@@ -1189,13 +2234,23 @@ function cacheLoadedPopupData(data) {
     readAllBefore: data.readAllBefore || '',
     readAllBeforeByMode: data.readAllBeforeByMode || {},
     watchRules: data.watchRules || [],
-    watchOnly: data.watchOnly === true
+    watchOnly: data.watchOnly === true,
+    ...(Number.isInteger(data.historyRevision) ? { historyRevision: data.historyRevision } : {})
   });
 }
 
-function isReadFast(item, readIdSet, readAllBeforeTime) {
-  if (getItemAliases(item).some(alias => readIdSet.has(alias))) return true;
-  if (readAllBeforeTime && getUnreadReferenceTime(item) <= readAllBeforeTime) return true;
+function isReadFast(item, readIdSet, readAllBeforeTime, precomputedTimeMs) {
+  if (!item || typeof item !== 'object') return false;
+  if (readIdSet.size > 0) {
+    const key = getItemStateKey(item);
+    if ((key && readIdSet.has(key)) ||
+        (item.id && readIdSet.has(String(item.id))) ||
+        (item.permalink && readIdSet.has(String(item.permalink))) ||
+        (item.url && readIdSet.has(String(item.url)))) {
+      return true;
+    }
+  }
+  if (readAllBeforeTime && getUnreadReferenceTime(item, precomputedTimeMs) <= readAllBeforeTime) return true;
   return false;
 }
 
@@ -1205,7 +2260,7 @@ function normalizeConfigSnapshot(data = {}) {
     interval: Math.max(Number(data.interval) || DEFAULT_INTERVAL, MIN_INTERVAL),
     theme: normalizeTheme(data.theme),
     fontFamily: normalizeFontFamily(data.fontFamily),
-    fontSize: data.fontSize || 'medium',
+    fontSize: normalizeFontSize(data.fontSize),
     openPositionMode: normalizeOpenPositionMode(data.openPositionMode),
     historyDays: normalizeHistoryDays(data.historyDays),
     watchOnly: data.watchOnly === true
@@ -1235,8 +2290,7 @@ function applyConfigSnapshot(config) {
   historyDaysEl.value = String(config.historyDays);
   watchOnlyEl.checked = config.watchOnly === true;
   applyTheme(config.theme);
-  applyFontFamily(config.fontFamily);
-  applyFontSize(config.fontSize);
+  applyTypography(config.fontFamily, config.fontSize);
   writePopupCache(config);
 }
 
@@ -1245,7 +2299,7 @@ const configMutationController = createConfigMutationController({
   setCommitted: config => { lastCommittedConfig = { ...config }; },
   apply: applyConfigSnapshot,
   persist: config => chrome.storage.local.set(config),
-  notify: () => chrome.runtime.sendMessage({ type: 'configChanged' })
+  notify: () => sendRuntimeMessageWithTimeout({ type: 'configChanged' }, RUNTIME_MESSAGE_TIMEOUT_MS, { retry: true })
 });
 
 async function saveConfig(options = {}) {
@@ -1254,7 +2308,9 @@ async function saveConfig(options = {}) {
   if (config.openPositionMode === 'unread') clearScrollPosition();
   await configMutationController.save(config, options);
   showPopupStatus('');
-  loadHistory(undefined, { immediate: true }).catch(() => showPopupStatus('内容加载失败，请重试。'));
+  if (options.reloadHistory !== false) {
+    loadHistory(undefined, { immediate: true }).catch(() => showPopupStatus('内容加载失败，请重试。'));
+  }
 }
 
 function saveConfigWithStatus(options = {}) {
@@ -1268,13 +2324,13 @@ function saveConfigWithStatus(options = {}) {
 
 const POPUP_HISTORY_STORAGE_KEYS = [
   'enabled', 'interval', 'theme', 'fontFamily', 'fontSize',
-  'history', 'readIds', 'readAllBefore', 'readAllBeforeByMode', 'historyDays',
+  'history', 'historyRevision', 'readIds', 'readAllBefore', 'readAllBeforeByMode', 'historyDays',
   'feedMode', 'openPositionMode', 'watchRules', 'watchOnly', 'allFeedContinuation'
 ];
 
 const POPUP_INITIAL_STORAGE_KEYS = [
   'enabled', 'interval', 'feedMode', 'theme', 'fontFamily', 'fontSize', 'openPositionMode', 'historyDays',
-  'history', 'readIds', 'readAllBefore', 'readAllBeforeByMode', 'watchRules', 'watchOnly', 'configSyncState'
+  'history', 'historyRevision', 'readIds', 'readAllBefore', 'readAllBeforeByMode', 'watchRules', 'watchOnly', 'configSyncState'
 ];
 
 const historyLoadController = createLatestWinsLoadController({
@@ -1318,7 +2374,7 @@ function loadHistory(mode, options = {}) {
   return historyLoadController.loadProjection(activeMode, { ...options, switchRequestId });
 }
 
-chrome.storage.onChanged.addListener(createPopupStorageChangeHandler({
+const popupStorageChangeHandler = createPopupStorageChangeHandler({
   getFeedMode: changes => {
     const state = feedModeSwitchController?.getState();
     if (state?.pendingMode) return state.pendingMode;
@@ -1328,7 +2384,23 @@ chrome.storage.onChanged.addListener(createPopupStorageChangeHandler({
   getSwitchRequestId: () => feedModeSwitchController?.getState().switchRequestId || 0,
   updateContinuationStatus: continuation => allFeedContinuationStatusController.update(continuation),
   scheduleLoad: historyLoadController.scheduleLoad
-}));
+});
+
+if (chrome.storage && chrome.storage.onChanged && typeof chrome.storage.onChanged.addListener === 'function') {
+  chrome.storage.onChanged.addListener((changes, areaName) => {
+    if (areaName && areaName !== 'local') return;
+    if (!changes) return;
+    popupStorageChangeHandler(changes, 'local');
+    if (changes.configSyncState) {
+      renderSyncState(changes.configSyncState.newValue);
+    }
+    const syncKeys = syncConfigApi.SYNC_CONFIG_KEYS || [];
+    const hasConfigChange = syncKeys.some(key => Object.prototype.hasOwnProperty.call(changes, key));
+    if (hasConfigChange) {
+      refreshPopupConfigFromStorage({ skipUnchangedWatchRules: true }).catch(() => {});
+    }
+  });
+}
 
 async function handleItemClick(e) {
   const item = e.target.closest('.item');
@@ -1346,8 +2418,20 @@ async function openHistoryItem(item) {
   const scrollAnchor = captureScrollAnchor(historyList);
   const previousReadIds = new Set(cachedReadIds);
   const optimisticAliases = [key, url].filter(alias => alias && !previousReadIds.has(alias));
-  const elements = Array.from(document.querySelectorAll(`.item[data-key="${CSS.escape(key)}"], .item[data-url="${CSS.escape(url)}"]`));
+  const selector = `.item[data-key="${CSS.escape(key)}"], .item[data-url="${CSS.escape(url)}"]`;
+  const elements = Array.from(document.querySelectorAll(selector));
   const previousUnread = new Map(elements.map(el => [el, el.classList.contains('unread')]));
+  const previousVirtualUnreadKeys = new Set();
+  const previousVirtualUnreadUrls = new Set();
+  if (virtualListState.active) {
+    for (let i = 0; i < virtualListState.entries.length; i++) {
+      const entry = virtualListState.entries[i];
+      if ((entry.key === key || entry.openUrl === url) && entry.isUnread) {
+        if (entry.key) previousVirtualUnreadKeys.add(entry.key);
+        else if (entry.openUrl) previousVirtualUnreadUrls.add(entry.openUrl);
+      }
+    }
+  }
 
   const applyOptimistic = () => {
     if (!cachedReadIds.has(key)) {
@@ -1356,26 +2440,82 @@ async function openHistoryItem(item) {
       writePopupCache({ readIds: [...cachedReadIds] });
       lastRenderSignature = '';
     }
+    if (virtualListState.active) {
+      previousVirtualUnreadKeys.forEach(entryKey => {
+        const idx = virtualListState.indexByKey.get(entryKey);
+        if (idx !== undefined && virtualListState.entries[idx]) {
+          virtualListState.entries[idx].isUnread = false;
+        }
+      });
+      if (previousVirtualUnreadUrls.size > 0) {
+        for (let i = 0; i < virtualListState.entries.length; i++) {
+          const entry = virtualListState.entries[i];
+          if (!entry.key && previousVirtualUnreadUrls.has(entry.openUrl)) {
+            entry.isUnread = false;
+          }
+        }
+      }
+    }
     elements.forEach(el => {
       el.classList.remove('unread');
       el.classList.add('read');
     });
-    const unreadEls = document.querySelectorAll('.item.unread');
     refreshUnreadNavigatorFromDom();
-    if (unreadEls.length > 0) markAllReadBtn.classList.add('visible');
+    if (hasAnyUnreadItem()) markAllReadBtn.classList.add('visible');
     else if (!markAllReadBtn.classList.contains('is-confirmed')) markAllReadBtn.classList.remove('visible');
   };
   const rollback = () => {
     cachedReadIds = removeOptimisticReadAliases(cachedReadIds, optimisticAliases, previousReadIds);
     writePopupCache({ readIds: [...cachedReadIds] });
     lastRenderSignature = '';
-    previousUnread.forEach((wasUnread, el) => {
-      if (wasUnread) {
-        el.classList.remove('read');
-        el.classList.add('unread');
+    if (virtualListState.active) {
+      const restoreEntryUnread = entry => {
+        if (!entry) return;
+        entry.isUnread = true;
+        const mountedEl = virtualListState.mountedByKey.get(entry.domKey);
+        if (mountedEl?.classList) {
+          mountedEl.classList.remove('read');
+          mountedEl.classList.add('unread');
+        }
+      };
+      previousVirtualUnreadKeys.forEach(entryKey => {
+        const idx = virtualListState.indexByKey.get(entryKey);
+        if (idx !== undefined) restoreEntryUnread(virtualListState.entries[idx]);
+      });
+      if (previousVirtualUnreadUrls.size > 0) {
+        for (let i = 0; i < virtualListState.entries.length; i++) {
+          const entry = virtualListState.entries[i];
+          if (!entry.key && previousVirtualUnreadUrls.has(entry.openUrl)) {
+            restoreEntryUnread(entry);
+          }
+        }
       }
+    }
+    const anyWasUnread = previousVirtualUnreadKeys.size > 0 || previousVirtualUnreadUrls.size > 0 || Array.from(previousUnread.values()).some(Boolean);
+    let anyDetached = false;
+    previousUnread.forEach((wasUnread, el) => {
+      if (!wasUnread) return;
+      if (el.isConnected === false) {
+        anyDetached = true;
+        return;
+      }
+      el.classList.remove('read');
+      el.classList.add('unread');
     });
-    if (Array.from(previousUnread.values()).some(Boolean)) {
+    if (anyDetached) {
+      const liveMatches = Array.from(document.querySelectorAll(selector));
+      if (liveMatches.length > 0) {
+        liveMatches.forEach(el => {
+          el.classList.remove('read');
+          el.classList.add('unread');
+        });
+      } else if (virtualListState.active) {
+        renderVirtualSlice(true);
+      } else {
+        loadHistory(undefined, { immediate: true, forceRender: true }).catch(() => {});
+      }
+    }
+    if (anyWasUnread) {
       markAllReadBtn.classList.add('visible');
     }
     refreshUnreadNavigatorFromDom();
@@ -1384,17 +2524,23 @@ async function openHistoryItem(item) {
   const result = await runOpenItemMutation({
     applyOptimistic,
     rollback,
-    open: () => chrome.runtime.sendMessage({ type: 'openItem', url, ids: [key, url] }),
+    open: () => sendRuntimeMessageWithTimeout({ type: 'openItem', url, ids: [key, url] }),
     onFailure: reason => showPopupStatus(reason === 'unsafe-url'
       ? '无法打开此条目：链接必须使用 HTTPS。'
       : '打开条目失败，请重试。'),
     onPersistenceFailure: () => showPopupStatus('条目已打开，但已读状态更新失败，请重试。')
   });
-  const scrollCtx = await chrome.storage.local.get(['feedMode', 'historyDays']);
-  writeScrollPosition(
-    { feedMode: normalizeFeedMode(scrollCtx.feedMode), historyDays: normalizeHistoryDays(scrollCtx.historyDays) },
-    scrollAnchor
-  );
+  if (result?.ok !== false) {
+    const scrollCtx = await chrome.storage.local.get(['feedMode', 'historyDays', 'watchOnly']);
+    writeScrollPosition(
+      {
+        feedMode: normalizeFeedMode(scrollCtx.feedMode),
+        historyDays: normalizeHistoryDays(scrollCtx.historyDays),
+        watchOnly: scrollCtx.watchOnly === true
+      },
+      scrollAnchor
+    );
+  }
 
   return result;
 }
@@ -1414,8 +2560,19 @@ markAllReadBtn.addEventListener('click', async () => {
   markAllReadBtn.disabled = true;
   const feedbackStartedAt = Date.now();
   const scrollAnchor = captureScrollAnchor(historyList);
+  const changedVirtualKeys = new Set();
+  const changedVirtualUrls = new Set();
+  if (virtualListState.active) {
+    for (let i = 0; i < virtualListState.entries.length; i++) {
+      const entry = virtualListState.entries[i];
+      if (entry.isUnread) {
+        if (entry.key) changedVirtualKeys.add(entry.key);
+        else if (entry.openUrl) changedVirtualUrls.add(entry.openUrl);
+        entry.isUnread = false;
+      }
+    }
+  }
   const rollbackOptimisticReadState = applyOptimisticReadState(historyList.querySelectorAll('.item'), markAllReadBtn);
-  restoreScrollAnchor(historyList, scrollAnchor);
   const now = new Date().toISOString();
   refreshUnreadNavigatorFromDom();
   // The confirmation starts with the optimistic read state, not after the background commit,
@@ -1424,14 +2581,31 @@ markAllReadBtn.addEventListener('click', async () => {
   showButtonResult(markAllReadBtn, 'is-result-accent', 0);
   try {
     await runMarkAllReadMutation({
-      send: () => chrome.runtime.sendMessage({
+      send: () => sendRuntimeMessageWithTimeout({
         type: 'markAllRead',
         readAllBefore: now,
         // 只看特关时只标记可见的特关条目，非特关只是被隐藏，保持原未读状态。
         ...(renderedWatchOnly ? { scope: 'watch' } : {})
       }),
       rollback: () => {
+        if (virtualListState.active) {
+          changedVirtualKeys.forEach(entryKey => {
+            const idx = virtualListState.indexByKey.get(entryKey);
+            if (idx !== undefined && virtualListState.entries[idx]) {
+              virtualListState.entries[idx].isUnread = true;
+            }
+          });
+          if (changedVirtualUrls.size > 0) {
+            for (let i = 0; i < virtualListState.entries.length; i++) {
+              const entry = virtualListState.entries[i];
+              if (!entry.key && changedVirtualUrls.has(entry.openUrl)) {
+                entry.isUnread = true;
+              }
+            }
+          }
+        }
         rollbackOptimisticReadState();
+        if (virtualListState.active) renderVirtualSlice(true);
         restoreScrollAnchor(historyList, scrollAnchor);
       },
       reload: () => loadHistory(undefined, { immediate: true, forceRender: true, scrollAnchor }),
@@ -1463,9 +2637,6 @@ const settingsPanelController = popupReliability.createSettingsPanelController({
   trigger: settingsBtn,
   groups: settingGroups
 });
-function collapseSettingsGroups() {
-  settingsPanelController.collapseGroups();
-}
 
 function setSettingsOpen(isOpen, { focus = true } = {}) {
   settingsPanelController.setOpen(isOpen, { focus });
@@ -1507,7 +2678,7 @@ settingsPanel.addEventListener('transitionend', event => {
 settingsBtn.addEventListener('click', () => {
   const nextOpen = !settingsPanel.classList.contains('open');
   beginSettingsTrace(nextOpen);
-  settingsPanelController.toggle();
+  setSettingsOpen(nextOpen);
   requestAnimationFrame(updateSettingsScrollHint);
 });
 
@@ -1600,13 +2771,13 @@ if (browserSyncEnabledEl) {
     const nextEnabled = browserSyncEnabledEl.checked;
     browserSyncEnabledEl.disabled = true;
     try {
-      const response = await chrome.runtime.sendMessage({ type: 'setBrowserSyncEnabled', enabled: nextEnabled });
+      const response = await sendRuntimeMessageWithTimeout({ type: 'setBrowserSyncEnabled', enabled: nextEnabled });
       if (!response || !response.ok) throw new Error(response?.error || '同步设置保存失败');
       renderSyncState(response.syncState);
       if (response.reconciledAction === 'pull') {
         await refreshPopupConfigFromStorage({ reloadHistory: true, skipUnchangedWatchRules: true });
       }
-      if (context.source !== 'storage') showPopupStatus('');
+      showPopupStatus('');
     } catch (_e) {
       browserSyncEnabledEl.checked = !nextEnabled;
       showPopupStatus('更新同步设置失败，请重试。');
@@ -1642,7 +2813,7 @@ if (exportConfigBtn) {
       link.remove();
       setTimeout(() => URL.revokeObjectURL(url), 1000);
       flashMiniButtonLabel(exportConfigBtn, '成功', '导出', 'success');
-      if (context.source !== 'storage') showPopupStatus('');
+      showPopupStatus('');
     } catch (_e) {
       flashMiniButtonLabel(exportConfigBtn, '失败', '导出', 'fail');
       showPopupStatus('导出配置失败，请重试。');
@@ -1677,22 +2848,33 @@ if (importConfigBtn && importConfigFileEl) {
           return;
         }
       }
-      const response = await chrome.runtime.sendMessage({ type: 'importConfigSnapshot', raw: text });
+      const response = await sendRuntimeMessageWithTimeout({ type: 'importConfigSnapshot', raw: text });
       if (!response || !response.ok) {
         flashMiniButtonLabel(importConfigBtn, '失败', '导入', 'fail');
         showPopupStatus(response?.error || '导入配置失败，请检查文件格式。');
         return;
       }
+      const prevFeedMode = normalizeFeedMode(feedModeEl.value);
+      const prevHistoryDays = normalizeHistoryDays(historyDaysEl.value);
+      const prevWatchOnly = watchOnlyEl.checked === true;
       const nextSettings = response.settings || {};
+      const nextFeedMode = normalizeFeedMode(nextSettings.feedMode);
+      const nextHistoryDays = normalizeHistoryDays(nextSettings.historyDays);
+      const nextWatchOnly = nextSettings.watchOnly === true;
       configMutationController.observeCommitted(normalizeConfigSnapshot(nextSettings));
-      feedModeSwitchController.observeCommittedMode(normalizeFeedMode(nextSettings.feedMode));
+      feedModeSwitchController.observeCommittedMode(nextFeedMode);
       applyConfig({ ...nextSettings, configSyncState: response.syncState });
-      if (nextSettings.openPositionMode === 'unread') clearScrollPosition();
+      if (nextSettings.openPositionMode === 'unread' ||
+          nextFeedMode !== prevFeedMode ||
+          nextHistoryDays !== prevHistoryDays ||
+          nextWatchOnly !== prevWatchOnly) {
+        clearScrollPosition();
+      }
       flashMiniButtonLabel(importConfigBtn, '成功', '导入', 'success');
       const postImportStatus = response.syncError
         ? `配置已导入，但云同步失败：${response.syncError}`
         : (response.warning || '');
-      loadHistory(normalizeFeedMode(nextSettings.feedMode), { immediate: true })
+      loadHistory(nextFeedMode, { immediate: true })
         .then(() => {
           if (postImportStatus) showPopupStatus(postImportStatus);
         })
@@ -1706,27 +2888,16 @@ if (importConfigBtn && importConfigFileEl) {
   });
 }
 
-if (chrome.storage && chrome.storage.onChanged && typeof chrome.storage.onChanged.addListener === 'function') {
-  chrome.storage.onChanged.addListener((changes, areaName) => {
-    if (areaName && areaName !== 'local') return;
-    if (!changes) return;
-    if (changes.configSyncState) {
-      renderSyncState(changes.configSyncState.newValue);
-    }
-    const syncKeys = syncConfigApi.SYNC_CONFIG_KEYS || [];
-    const hasConfigChange = syncKeys.some(key => Object.prototype.hasOwnProperty.call(changes, key));
-    if (hasConfigChange) {
-      refreshPopupConfigFromStorage({ skipUnchangedWatchRules: true }).catch(() => {});
-    }
-  });
-}
-
 document.getElementById('copyLogs').addEventListener('click', function() {
   const button = this;
   const log = window.__popupPerf && window.__popupPerf.snapshot ? window.__popupPerf.snapshot().join('\n') : '';
   const showLabel = label => {
+    if (button._flashTimer) clearTimeout(button._flashTimer);
     button.textContent = label;
-    setTimeout(() => { button.textContent = '拷贝'; }, 1500);
+    button._flashTimer = setTimeout(() => {
+      button._flashTimer = null;
+      button.textContent = '拷贝';
+    }, 1500);
   };
   Promise.resolve()
     .then(() => navigator.clipboard.writeText(log))
@@ -1814,13 +2985,13 @@ if (watchRulesList) {
   });
 }
 
-enabledEl.addEventListener('change', () => { void saveConfigWithStatus().catch(() => {}); });
-intervalEl.addEventListener('change', () => { void saveConfigWithStatus().catch(() => {}); });
+enabledEl.addEventListener('change', () => { void saveConfigWithStatus({ reloadHistory: false }).catch(() => {}); });
+intervalEl.addEventListener('change', () => { void saveConfigWithStatus({ reloadHistory: false }).catch(() => {}); });
 feedModeSwitchController = createFeedModeSwitchController({
-  initialMode: normalizeFeedMode(readPopupCache()?.feedMode || feedModeEl.value),
+  initialMode: normalizeFeedMode(readPopupMetaCache()?.feedMode || feedModeEl.value),
   normalizeFeedMode,
   setDisabled: disabled => { feedModeEl.disabled = disabled; },
-  sendChange: feedMode => chrome.runtime.sendMessage({ type: 'feedModeChanged', feedMode }),
+  sendChange: feedMode => sendRuntimeMessageWithTimeout({ type: 'feedModeChanged', feedMode }, RUNTIME_NETWORK_MESSAGE_TIMEOUT_MS),
   loadProjection: loadHistory,
   readCommittedMode: async () => {
     const { feedMode } = await chrome.storage.local.get('feedMode');
@@ -1852,10 +3023,18 @@ feedModeEl.addEventListener('change', async () => {
   const spinReady = beginButtonLoading(pollBtn, 'feedMode');
   await feedModeSwitchController.switchFeedMode(nextFeedMode, { startedAt: feedbackStartedAt, spinReady });
 });
-themeEl.addEventListener('change', () => { void saveConfigWithStatus({ notifyBackground: false }).catch(() => {}); });
-fontFamilyEl.addEventListener('change', () => { requestAnimationFrame(updateSourceTitles); void saveConfigWithStatus({ notifyBackground: false }).catch(() => {}); });
-fontSizeEl.addEventListener('change', () => { requestAnimationFrame(updateSourceTitles); void saveConfigWithStatus({ notifyBackground: false }).catch(() => {}); });
-openPositionModeEl.addEventListener('change', () => { void saveConfigWithStatus({ notifyBackground: false }).catch(() => {}); });
+themeEl.addEventListener('change', () => { void saveConfigWithStatus({ notifyBackground: false, reloadHistory: false }).catch(() => {}); });
+fontFamilyEl.addEventListener('change', () => {
+  const preAnchor = virtualListState.active ? getVirtualScrollAnchorImpl() : null;
+  void saveConfigWithStatus({ notifyBackground: false, reloadHistory: false }).catch(() => {});
+  scheduleTypographyVirtualRefresh(preAnchor);
+});
+fontSizeEl.addEventListener('change', () => {
+  const preAnchor = virtualListState.active ? getVirtualScrollAnchorImpl() : null;
+  void saveConfigWithStatus({ notifyBackground: false, reloadHistory: false }).catch(() => {});
+  scheduleTypographyVirtualRefresh(preAnchor);
+});
+openPositionModeEl.addEventListener('change', () => { void saveConfigWithStatus({ notifyBackground: false, reloadHistory: false }).catch(() => {}); });
 historyDaysEl.addEventListener('change', () => {
   clearScrollPosition();
   void saveConfigWithStatus({ notifyBackground: false }).catch(() => {});
@@ -1878,6 +3057,7 @@ function handleHistoryScrollFrame() {
   historyScrollFrameScheduled = false;
   const trusted = pendingHistoryScrollTrusted;
   pendingHistoryScrollTrusted = false;
+  if (virtualListState.active) renderVirtualSlice(false);
   logPerf('scroll-event', {
     scrollTop: Math.round(historyList.scrollTop * 10) / 10,
     trusted,
@@ -1887,13 +3067,14 @@ function handleHistoryScrollFrame() {
   updateHistoryScrollControls();
   const data = {
     feedMode: feedModeEl.value,
-    historyDays: Number(historyDaysEl.value)
+    historyDays: Number(historyDaysEl.value),
+    watchOnly: watchOnlyEl.checked === true
   };
   scheduleScrollPositionWrite(data);
 }
 
 scrollToTopBtn.addEventListener('click', () => scrollHistoryTo(0));
-scrollToBottomBtn.addEventListener('click', () => scrollHistoryTo(historyList.scrollHeight));
+scrollToBottomBtn.addEventListener('click', () => scrollHistoryToBottom());
 jumpToUnreadBtn.addEventListener('click', jumpToUnread);
 
 pollBtn.addEventListener('click', async () => {
@@ -1903,11 +3084,11 @@ pollBtn.addEventListener('click', async () => {
     watchOnly: watchOnlyEl.checked === true
   });
   // Save synchronously in case the popup closes before the request completes.
-  writeScrollPosition({ feedMode: feedModeEl.value, historyDays: Number(historyDaysEl.value) });
+  writeScrollPosition({ feedMode: feedModeEl.value, historyDays: Number(historyDaysEl.value), watchOnly: watchOnlyEl.checked === true });
   const spinReady = beginButtonLoading(pollBtn, 'refresh');
   pollBtn.disabled = true;
   try {
-    const response = await chrome.runtime.sendMessage({ type: 'pollNow' });
+    const response = await sendRuntimeMessageWithTimeout({ type: 'pollNow' }, RUNTIME_NETWORK_MESSAGE_TIMEOUT_MS);
     if (!response || response.ok === false) {
       const responseStatus = Number(response?.status);
       throw Object.assign(new Error(response?.error || 'manual poll failed'), {
@@ -1922,7 +3103,7 @@ pollBtn.addEventListener('click', async () => {
     const { failCount = 0 } = await chrome.storage.local.get('failCount');
     await loadHistory();
     // A skipped render may emit no scroll event; persist the current anchor explicitly.
-    writeScrollPosition({ feedMode: feedModeEl.value, historyDays: Number(historyDaysEl.value) });
+    writeScrollPosition({ feedMode: feedModeEl.value, historyDays: Number(historyDaysEl.value), watchOnly: watchOnlyEl.checked === true });
     await spinReady;
     endButtonLoading(pollBtn, 'refresh', failCount === 0);
     logPerf('poll-end', {
@@ -1938,7 +3119,7 @@ pollBtn.addEventListener('click', async () => {
       await loadHistory(undefined, { immediate: true }).catch(() => {});
     }
     showPopupStatus(formatRefreshErrorMessage(e) || '刷新失败，请重试。');
-    const diag = await chrome.storage.local.get(['failCount', 'nextAllowedPollAt', 'pollBackoffScope', 'lastCheck']).catch(() => ({}));
+    const diag = await chrome.storage.local.get(['failCount', 'nextAllowedPollAt', 'manualBackoffUntil', 'pollBackoffScope', 'lastCheck']).catch(() => ({}));
     logPerf('poll-end', {
       ok: false,
       durationMs: Number((performance.now() - pollStartedAt).toFixed(1)),
@@ -1949,6 +3130,8 @@ pollBtn.addEventListener('click', async () => {
       backoff: e?.backoff === true || undefined,
       partial: e?.partial === true || undefined,
       nextAllowedPollAt: e?.nextAllowedPollAt || diag.nextAllowedPollAt || undefined,
+      autoBackoffUntil: diag.nextAllowedPollAt || undefined,
+      manualBackoffUntil: diag.manualBackoffUntil || undefined,
       backoffScope: diag.pollBackoffScope || undefined,
       failCount: Number(diag.failCount || 0),
       lastCheck: diag.lastCheck || undefined,
@@ -1980,7 +3163,7 @@ const popupInitializationController = createPopupInitializationController({
   waitForPaint: waitForNextPaint,
   renderCache: data => {
     const beforeScrollTop = historyList.scrollTop;
-    renderHistory(data, { applyInitialPosition: true, persistWatchPins: false });
+    renderHistory(data, { applyInitialPosition: true, persistWatchPins: false, isPreviewCache: true });
     suppressScrollPersistenceForFrames();
     logPerf('scroll-render', { phase: 'cache', beforeScrollTop, afterScrollTop: historyList.scrollTop });
     logPerf('render-cache');
@@ -2008,8 +3191,11 @@ const popupInitializationController = createPopupInitializationController({
   renderStorage: data => {
     const beforeScrollTop = historyList.scrollTop;
     const scrollAnchor = captureScrollAnchor(historyList);
-    renderHistory(data, scrollAnchor?.anchorUrl
-      ? { scrollAnchor }
+    const effectiveAnchor = pendingTypographyAnchor || scrollAnchor;
+    pendingTypographyAnchor = null;
+    const shouldRestoreAnchor = !deferredInitialScrollRestore && Boolean(effectiveAnchor?.anchorKey || effectiveAnchor?.anchorUrl || scrollAnchor?.anchorKey || scrollAnchor?.anchorUrl);
+    renderHistory(data, shouldRestoreAnchor
+      ? { scrollAnchor: effectiveAnchor }
       : { applyInitialPosition: true });
     suppressScrollPersistenceForFrames();
     logPerf('scroll-render', {

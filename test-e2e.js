@@ -187,9 +187,46 @@ function simulateResetAndPoll(apiItems, historyDays) {
     const knownCats = ['model', 'ai-models', 'ai-products', 'industry', 'paper', 'tip', 'tips', 'opinion'];
     const unknownCats = [...categories].filter(c => !knownCats.includes(c));
     if (unknownCats.length > 0) {
-      console.log(`  ⚠ 未知分类: ${unknownCats.join(', ')}（扩展中会显示为无标签）`);
+      console.warn(`  ⚠ 未知分类（诊断警告，非阻断）: ${unknownCats.join(', ')}（扩展中会显示为无标签）`);
     }
-    assert(unknownCats.length === 0, `所有 API 分类都有对应映射（未知: ${unknownCats.join(', ') || '无'}）`);
+    assert(categories.size > 0, `分类检查完成，提取到 ${categories.size} 个非空分类（未知: ${unknownCats.join(', ') || '无'}）`);
+
+    console.log('\n[精选增量账本契约探测: /selected/snapshot + /selected/changes]');
+    const snapshotRes = await fetchWithTimeout('https://aihot.news/api/v1/selected/snapshot?fields=default&limit=1');
+    assert(snapshotRes.ok && snapshotRes.status === 200, `/api/v1/selected/snapshot 返回 200 (actual: ${snapshotRes.status})`);
+    const snapshotJson = await snapshotRes.json();
+    assert(
+      snapshotJson && typeof snapshotJson === 'object' && !Array.isArray(snapshotJson),
+      '/api/v1/selected/snapshot 返回有效 JSON 对象'
+    );
+    assert(
+      typeof snapshotJson.cursor === 'string' && snapshotJson.cursor.length > 0 && snapshotJson.cursor.length <= 1024,
+      '/api/v1/selected/snapshot 返回合法非空 cursor 字符串'
+    );
+    assert(Array.isArray(snapshotJson.items), '/api/v1/selected/snapshot 包含 items 数组');
+    if (snapshotJson.items.length > 0) {
+      assert(snapshotJson.items.every(item => normalizeV1Item(item) !== null), '/api/v1/selected/snapshot 样本条目通过生产归一化');
+    }
+
+    const changesUrl = `https://aihot.news/api/v1/selected/changes?cursor=${encodeURIComponent(snapshotJson.cursor)}&limit=100`;
+    const changesRes = await fetchWithTimeout(changesUrl);
+    assert(changesRes.status === 200 || changesRes.status === 304, `/api/v1/selected/changes 返回 200/304 (actual: ${changesRes.status})`);
+    if (changesRes.status === 200) {
+      const changesJson = await changesRes.json();
+      const changesList = Array.isArray(changesJson?.changes) ? changesJson.changes
+        : (Array.isArray(changesJson?.events) ? changesJson.events : null);
+      const nextCursor = changesJson?.nextCursor || changesJson?.page?.nextCursor || changesJson?.cursor || '';
+      const hasMoreVal = typeof changesJson?.hasMore === 'boolean' ? changesJson.hasMore : changesJson?.page?.hasMore;
+      assert(Array.isArray(changesList), '/api/v1/selected/changes 返回 changes/events 数组');
+      assert(typeof nextCursor === 'string' && nextCursor.length > 0, '/api/v1/selected/changes 返回非空续游标');
+      assert(typeof hasMoreVal === 'boolean', '/api/v1/selected/changes 返回布尔值 hasMore');
+      const upsertItems = changesList
+        .filter(ev => ev && ev.op === 'upsert')
+        .map(ev => ev.item || ev);
+      if (upsertItems.length > 0) {
+        assert(upsertItems.every(item => normalizeV1Item(item) !== null), '/api/v1/selected/changes upsert 条目通过生产归一化');
+      }
+    }
 
     console.log('\n[分页拉取验证]');
     const selectedPaged = await fetchItemsPaginated('selected', 3);

@@ -156,6 +156,27 @@
       --brand-hot-dot: #e40012;
       --brand-hot-glow: rgba(228,0,18,0.30);
     }
+
+    /* Hoisted read-state color mixes: evaluated once on <html> per theme instead of per item node. */
+    :root, [data-theme] {
+      --read-title: color-mix(in oklab, var(--text-unread-2) 75%, var(--text-read));
+      --read-summary: color-mix(in oklab, var(--text-read) 90%, var(--bg));
+      --read-meta: color-mix(in oklab, var(--text-3) 86%, var(--bg));
+      --read-watch-fg: color-mix(in oklab, var(--accent) 78%, var(--bg));
+      --read-watch-bg: color-mix(in srgb, var(--accent) 6%, transparent);
+      --read-cat-model-fg: color-mix(in oklab, var(--cat-model) 80%, var(--bg));
+      --read-cat-model-bg: color-mix(in srgb, var(--cat-model) 5%, transparent);
+      --read-cat-products-fg: color-mix(in oklab, var(--cat-products) 80%, var(--bg));
+      --read-cat-products-bg: color-mix(in srgb, var(--cat-products) 5%, transparent);
+      --read-cat-industry-fg: color-mix(in oklab, var(--cat-industry) 80%, var(--bg));
+      --read-cat-industry-bg: color-mix(in srgb, var(--cat-industry) 5%, transparent);
+      --read-cat-paper-fg: color-mix(in oklab, var(--cat-paper) 80%, var(--bg));
+      --read-cat-paper-bg: color-mix(in srgb, var(--cat-paper) 5%, transparent);
+      --read-cat-tips-fg: color-mix(in oklab, var(--cat-tips) 80%, var(--bg));
+      --read-cat-tips-bg: color-mix(in srgb, var(--cat-tips) 5%, transparent);
+      --read-cat-default-fg: color-mix(in oklab, var(--cat-default) 86%, var(--bg));
+      --read-cat-default-bg: color-mix(in srgb, var(--cat-default) 5%, transparent);
+    }
     /* Summaries carry the main reading load (median ~130 chars), so they anchor the scale at
        13-17px while meta stays 2-3px smaller (11-14px). Titles lead summaries by 1px (2px at
        xxlarge) and vertical item padding breathes with font size while horizontal stays 12px. */
@@ -289,8 +310,8 @@
     }
 
     @keyframes logo-dot-breathe {
-      0%, 100% { opacity: 0.8; transform: scale(0.8); filter: drop-shadow(0 0 3px var(--brand-hot-glow)); }
-      50% { opacity: 0.6; transform: scale(0.6); filter: drop-shadow(0 0 3px var(--brand-hot-glow)); }
+      0%, 100% { opacity: 0.8; transform: scale(0.8); }
+      50% { opacity: 0.6; transform: scale(0.6); }
     }
 
     .actions {
@@ -1142,9 +1163,15 @@
       flex: 1;
       overflow-y: auto;
       overscroll-behavior: contain;
+      contain: layout style paint;
       background: var(--bg);
       scrollbar-width: none;
       -ms-overflow-style: none;
+    }
+
+    .virtual-spacer {
+      width: 100%;
+      pointer-events: none;
     }
 
     .list::-webkit-scrollbar { width: 0; height: 0; }
@@ -1187,6 +1214,7 @@
       align-items: flex-start;
       padding: var(--item-pad-y, 12px) 12px;
       border-bottom: 1px solid var(--border);
+      contain: layout style;
       cursor: pointer;
       user-select: none;
       -webkit-user-select: none;
@@ -1194,7 +1222,8 @@
       -ms-user-select: none;
     }
 
-    .item:last-child { border-bottom: none; }
+    .item:last-child,
+    .item.is-last-item { border-bottom: none; }
 
     .item:hover {
       background: color-mix(in srgb, var(--bg-item-hover) 88%, #000);
@@ -1226,25 +1255,25 @@
        below unread for the title, less for the quieter lines, so a fully read list stays easy
        to scan while the unread rows still stand out. */
     .item.read .item-title {
-      color: color-mix(in oklab, var(--text-unread-2) 75%, var(--text-read));
+      color: var(--read-title);
     }
 
     /* The meta line and its tags step back toward the background too (mixing with --text-read
        would only grey them, it is about as light as the tag colors). Contrast stays about 4.5. */
     .item.read .item-meta {
-      color: color-mix(in oklab, var(--text-3) 86%, var(--bg));
+      color: var(--read-meta);
     }
 
-    .item.read .cat-tag.cat-model { color: color-mix(in oklab, var(--cat-model) 80%, var(--bg)); background: color-mix(in srgb, var(--cat-model) 5%, transparent); }
-    .item.read .cat-tag.cat-products { color: color-mix(in oklab, var(--cat-products) 80%, var(--bg)); background: color-mix(in srgb, var(--cat-products) 5%, transparent); }
-    .item.read .cat-tag.cat-industry { color: color-mix(in oklab, var(--cat-industry) 80%, var(--bg)); background: color-mix(in srgb, var(--cat-industry) 5%, transparent); }
-    .item.read .cat-tag.cat-paper { color: color-mix(in oklab, var(--cat-paper) 80%, var(--bg)); background: color-mix(in srgb, var(--cat-paper) 5%, transparent); }
-    .item.read .cat-tag.cat-tips { color: color-mix(in oklab, var(--cat-tips) 80%, var(--bg)); background: color-mix(in srgb, var(--cat-tips) 5%, transparent); }
-    .item.read .cat-tag.cat-default { color: color-mix(in oklab, var(--cat-default) 86%, var(--bg)); background: color-mix(in srgb, var(--cat-default) 5%, transparent); }
+    .item.read .cat-tag.cat-model { color: var(--read-cat-model-fg); background: var(--read-cat-model-bg); }
+    .item.read .cat-tag.cat-products { color: var(--read-cat-products-fg); background: var(--read-cat-products-bg); }
+    .item.read .cat-tag.cat-industry { color: var(--read-cat-industry-fg); background: var(--read-cat-industry-bg); }
+    .item.read .cat-tag.cat-paper { color: var(--read-cat-paper-fg); background: var(--read-cat-paper-bg); }
+    .item.read .cat-tag.cat-tips { color: var(--read-cat-tips-fg); background: var(--read-cat-tips-bg); }
+    .item.read .cat-tag.cat-default { color: var(--read-cat-default-fg); background: var(--read-cat-default-bg); }
 
     .item.read .watch-badge {
-      color: color-mix(in oklab, var(--accent) 78%, var(--bg));
-      background: color-mix(in srgb, var(--accent) 6%, transparent);
+      color: var(--read-watch-fg);
+      background: var(--read-watch-bg);
     }
 
     /* Category tag */
@@ -1316,7 +1345,7 @@
     /* Steps back toward the background like the meta line, so the read title leads by about 12
        OKLCH lightness, the same step as unread rows. Contrast stays above 6. */
     .item.read .item-summary {
-      color: color-mix(in oklab, var(--text-read) 90%, var(--bg));
+      color: var(--read-summary);
     }
 
     .item-meta {
@@ -1439,10 +1468,6 @@
   </style>
   <script src="popup-log.js"></script>
   <script src="popup-boot.js"></script>
-  <script src="feed-state.js"></script>
-  <script src="watch-rules.js"></script>
-  <script src="sync-config.js"></script>
-  <script src="popup-reliability.js"></script>
 </head>
   <body style="width: 420px; min-width: 420px; height: 600px; min-height: 600px; background: var(--bg, #111110); color-scheme: var(--color-scheme, dark);">
   <div class="header">
@@ -1498,7 +1523,6 @@
           <div class="setting-row">
             <label>检查频率</label>
             <select class="select-mini" id="interval" aria-label="检查频率">
-              <option value="2">2 分钟</option>
               <option value="5" selected>5 分钟</option>
               <option value="15">15 分钟</option>
               <option value="30">30 分钟</option>
@@ -1643,6 +1667,10 @@
   </div>
   <div class="popup-status" id="popupStatus" role="status" aria-live="polite" aria-atomic="true"></div>
 
+  <script src="feed-state.js"></script>
+  <script src="watch-rules.js"></script>
+  <script src="sync-config.js"></script>
+  <script src="popup-reliability.js"></script>
   <script src="popup.js"></script>
 </body>
 </html>

@@ -125,6 +125,21 @@ function testFormatRefreshErrorMessage() {
     '切换内容源失败，已恢复原选择。',
     '切源普通失败沿用常规回滚提示'
   );
+  assert.strictEqual(
+    formatRefreshErrorMessage({ status: 566, backoff: true, nextAllowedPollAt: new Date(now + 3600_000).toISOString() }, now),
+    '触发站点频率限制，请 60 分钟后再试。',
+    'HTTP 566 限流返回清晰中文频率限制提示'
+  );
+  assert.strictEqual(
+    formatRefreshErrorMessage({ status: 567, partial: true, nextAllowedPollAt: new Date(now + 1800_000).toISOString() }, now),
+    '已更新最新内容，触发站点频率限制，其余分页请 30 分钟后再试。',
+    'HTTP 567 部分分页落盘提示其余分页频率限制等待时间'
+  );
+  assert.strictEqual(
+    formatFeedModeErrorMessage({ status: 566, backoff: true, nextAllowedPollAt: new Date(now + 1200_000).toISOString() }, now),
+    '触发站点频率限制，请 20 分钟后再试，已恢复原选择。',
+    '切源触发 HTTP 566 提示频率限制并已恢复原选择'
+  );
 }
 
 function testSettingsPanelControllerFocusAndInertState() {
@@ -720,6 +735,8 @@ async function testConfigMutationControllerLatestSafeRollback() {
   failPersist = true;
   await assert.rejects(controller.save({ theme: 'green-dark' }), /write failed/);
   assert.deepStrictEqual(applied.at(-1), { theme: 'dark' }, 'failed config write restores the last committed controls');
+  assert.strictEqual(controller.observeCommitted({ theme: 'slate-night' }), true, 'failed persist clears pendingLocalIntent so subsequent remote sync is accepted');
+  assert.deepStrictEqual(committed, { theme: 'slate-night' }, 'remote sync update commits cleanly after prior persist failure');
   failPersist = false;
   notifyResult = { ok: false, error: 'alarm failed' };
   await assert.rejects(controller.save({ theme: 'chrome-dark' }), /alarm failed/);
@@ -1152,6 +1169,83 @@ async function testMarkAllReadMutationSeparatesCommitAndReloadFailure() {
   assert.deepStrictEqual(refreshEvents, ['committed', 'reload', 'reload', 'failure:true'], 'post-commit reload failure never rolls back the durable success');
 }
 
+async function testInitializationRecoversWhenFeedModeDriftsBetweenReads() {
+  const rendered = [];
+  const initializer = createPopupInitializationController({
+    getLoadVersion: () => 0,
+    getSwitchState: () => ({ switchRequestId: 0, pendingMode: null }),
+    normalizeFeedMode: mode => mode === 'all' ? 'all' : 'selected',
+    readCommittedMode: async () => 'selected',
+    readWarmCache: async () => null,
+    readFullStorage: async () => ({ feedMode: 'all', history: [{ id: 'authoritative-all' }] }),
+    prepareStorage: (storageData, cachedData) => ({ ...storageData, hadCache: Boolean(cachedData) }),
+    applyCache: () => {},
+    renderCache: () => {},
+    applyStorage: (data, mode) => rendered.push(`apply:${mode}`),
+    renderStorage: (data, mode) => rendered.push(`render:${mode}:${data.history[0].id}:cache=${data.hadCache}`),
+    waitForPaint: async () => rendered.push('paint')
+  });
+  const result = await initializer.initialize();
+  assert.strictEqual(result.stale, false, 'concurrent mode drift without newer load still renders authoritative storage');
+  assert.deepStrictEqual(
+    rendered,
+    ['apply:all', 'paint', 'render:all:authoritative-all:cache=false'],
+    'does not stay stuck on skeleton when feedMode changed between mode read and full storage read'
+  );
+}
+
+function testCaptureScrollAnchorUsesBinarySearch() {
+  let rectReads = 0;
+  const items = Array.from({ length: 2500 }, (_, i) => ({
+    dataset: { key: `item-${i}`, url: `https://example.com/${i}` },
+    classList: { contains: () => false },
+    getBoundingClientRect() {
+      rectReads++;
+      return { top: i * 100 - 180025, bottom: (i + 1) * 100 - 180025 };
+    }
+  }));
+  const scroller = {
+    scrollTop: 180025,
+    getBoundingClientRect: () => ({ top: 0 }),
+    querySelectorAll: () => items
+  };
+  const anchor = captureScrollAnchor(scroller);
+  assert.strictEqual(anchor.anchorKey, 'item-1800', 'binary search finds the exact first visible item');
+  assert.ok(rectReads <= 20, `expected O(log N) rect reads <= 20 for 2500 items, got ${rectReads}`);
+}
+
+function testHistoryRenderSignatureRevisionFastPath() {
+  const history = [
+    { id: 'item-1', url: 'https://example.com/1', time: '2026-09-20T12:00:00Z', summary: '长'.repeat(3000) },
+    { id: 'item-2', url: 'https://example.com/2', time: '2026-09-20T11:00:00Z', summary: '摘'.repeat(3000) }
+  ];
+  const rules = [{ id: 'r1', enabled: true }];
+  const sig1 = buildHistoryRenderSignature(history, 1, rules, () => false, {
+    historyRevision: 10,
+    feedMode: 'all',
+    watchOnly: false,
+    readDigest: 'abc',
+    pinnedKeys: ['item-1']
+  });
+  const sig2 = buildHistoryRenderSignature(history, 1, rules, () => false, {
+    historyRevision: 11,
+    feedMode: 'all',
+    watchOnly: false,
+    readDigest: 'abc',
+    pinnedKeys: ['item-1']
+  });
+  const sigReadChanged = buildHistoryRenderSignature(history, 1, rules, () => false, {
+    historyRevision: 10,
+    feedMode: 'all',
+    watchOnly: false,
+    readDigest: 'def',
+    pinnedKeys: ['item-1']
+  });
+  assert.notStrictEqual(sig1, sig2, 'incrementing historyRevision invalidates fast signature');
+  assert.notStrictEqual(sig1, sigReadChanged, 'changing readDigest invalidates fast signature');
+  assert.ok(sig1.length < 300, 'revision signature stays O(1) compact regardless of history size');
+}
+
 (async () => {
   testPopupStatusControllerKeepsErrorsVisible();
   testFormatRefreshErrorMessage();
@@ -1186,6 +1280,9 @@ async function testMarkAllReadMutationSeparatesCommitAndReloadFailure() {
   testWatchRuleFocusRestoration();
   testHistoryRenderSignatureIncludesWatchRuleMembership();
   await testMarkAllReadMutationSeparatesCommitAndReloadFailure();
+  await testInitializationRecoversWhenFeedModeDriftsBetweenReads();
+  testCaptureScrollAnchorUsesBinarySearch();
+  testHistoryRenderSignatureRevisionFastPath();
   console.log('结果: popup reliability tests passed');
 })().catch(error => {
   console.error(error);

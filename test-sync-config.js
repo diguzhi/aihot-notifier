@@ -191,7 +191,8 @@ async function runTests() {
   assert(Object.keys(snapshot.settings).length === 10, '快照严格白名单 10 个配置键');
   assert(!('history' in snapshot.settings) && !('readIds' in snapshot.settings), '快照不包含 history 或 readIds');
   assert(snapshot.settings.enabled === false, '保留 enabled=false');
-  assert(snapshot.settings.interval === 2, '过小 interval 归一化到最小值 2');
+  assert(snapshot.settings.interval === 5, '过小 interval 归一化到最小值 5');
+  assert(syncConfig.buildConfigSnapshot({ interval: 2 }).settings.interval === 5, '旧版 2 分钟 interval 自动归一化到 5 分钟');
   assert(snapshot.settings.feedMode === 'all', '非法 feedMode 回退为 all');
   assert(snapshot.settings.watchOnly === true, '保留 watchOnly=true');
   assert(snapshot.settings.historyDays === 7, '过大 historyDays 归一化到 7');
@@ -470,6 +471,296 @@ async function runTests() {
   assert(lwwRes.ok && lwwRes.action === 'pull', 'SW 唤醒补推发现远端更新更晚时改为 pull 而非覆盖远端');
   assert(lwwFlushEnv.localArea._store.theme === 'chrome-dark' && lwwFlushEnv.localArea._store.feedMode === 'selected', '远端更新的配置已正确应用到本地且无死锁');
   assert(lwwFlushEnv.localArea._store.configSyncState.pendingPush === false, '对账拉取完成后清除 pendingPush');
+
+  console.log('\n[9. 字节计长、转义与 8192B 压线分片边界验证]');
+  assert(
+    syncConfig.DEFAULT_SYNC_CONFIG_HASH === syncConfig.computeSettingsHash(syncConfig.DEFAULT_SYNC_CONFIG),
+    '预计算 DEFAULT_SYNC_CONFIG_HASH 与实时哈希一致'
+  );
+  assert(typeof syncConfig.SYNC_CHUNK_PREFIX === 'string' && syncConfig.SYNC_CHUNK_PREFIX.length > 0, '导出 SYNC_CHUNK_PREFIX 常量');
+
+  // Verify every ASCII code point 0x00..0x7F and representative Unicode / surrogate edge cases
+  let allCodePointsMatch = true;
+  for (let code = 0; code < 128; code++) {
+    const ch = String.fromCharCode(code);
+    const expectedUtf8 = Buffer.byteLength(ch, 'utf8');
+    const expectedJson = Buffer.byteLength(JSON.stringify(ch), 'utf8');
+    if (syncConfig.getUtf8ByteLength(ch) !== expectedUtf8 || syncConfig.getJsonEncodedStringBytes(ch) !== expectedJson) {
+      allCodePointsMatch = false;
+      break;
+    }
+  }
+  assert(allCodePointsMatch, '全量 ASCII 0x00-0x7F（含控制字符/引号/反斜杠）UTF-8 与 JSON 字节计数与 V8 100% 一致');
+
+  const unicodeEdgeSamples = [
+    '',
+    'ascii-only-123',
+    '"quoted"\\backslash\b\f\n\r\t\x00\x01\x0b\x1f\x7f',
+    '\u0080\u00e9\u07ff',
+    '\u0800中文测试\u2028\u2029\uffff',
+    '🚀🤖𠀀👨‍👩‍👧‍👦\ud800\udc00\udbff\udfff',
+    '\ud800',
+    '\udbff',
+    '\udc00',
+    '\udfff',
+    '\ud800a',
+    'a\ud800',
+    '\udc00\ud800',
+    '\ud800\ud800\udc00',
+    '混合"\\"\n\x00中🚀\ud800x\udc00\ud83d\ude80尾'
+  ];
+  const allUnicodeMatch = unicodeEdgeSamples.every(sample => (
+    syncConfig.getUtf8ByteLength(sample) === Buffer.byteLength(sample, 'utf8') &&
+    syncConfig.getJsonEncodedStringBytes(sample) === Buffer.byteLength(JSON.stringify(sample), 'utf8')
+  ));
+  assert(allUnicodeMatch, '中英文/Emoji 代理对/孤立代理码元/控制字符/U+2028/U+2029 字节计数与真实 UTF-8/JSON 完全一致');
+
+  // Exact 8192B boundary splitting with mixed escape chars, Chinese, emojis, lone surrogates
+  const trickyUnit = 'A"\\\n\t\x00\x1f中é🚀\ud800x\udc00';
+  const boundaryInput = trickyUnit.repeat(850); // ~31KB JSON encoded -> 4 chunks at 8192B limit
+  const boundaryChunks = syncConfig.splitUtf8String(boundaryInput, 8192);
+  assert(boundaryChunks.length >= 3, `混合特殊字符按 8192B 配额拆分为多分片（${boundaryChunks.length} 片）`);
+  assert(boundaryChunks.join('') === boundaryInput, '8192B 边界分片拼接后与原字符串逐码元一致');
+
+  let chunksExactAndWithin8192 = true;
+  let noSplitValidSurrogatePair = true;
+  for (let i = 0; i < boundaryChunks.length; i++) {
+    const chunk = boundaryChunks[i];
+    const key = `${syncConfig.SYNC_CHUNK_PREFIX}${i}`;
+    const realJsonBytes = Buffer.byteLength(JSON.stringify(chunk), 'utf8');
+    const calcJsonBytes = syncConfig.getJsonEncodedStringBytes(chunk);
+    const totalItemBytes = Buffer.byteLength(key, 'utf8') + realJsonBytes;
+    if (realJsonBytes !== calcJsonBytes || totalItemBytes > 8192) {
+      chunksExactAndWithin8192 = false;
+    }
+    if (i > 0) {
+      const prevLast = boundaryChunks[i - 1].charCodeAt(boundaryChunks[i - 1].length - 1);
+      const currFirst = chunk.charCodeAt(0);
+      if (prevLast >= 0xd800 && prevLast <= 0xdbff && currFirst >= 0xdc00 && currFirst <= 0xdfff) {
+        noSplitValidSurrogatePair = false;
+      }
+    }
+  }
+  assert(chunksExactAndWithin8192, '每个分片真实 JSON UTF-8 字节数与新计长完全一致且严格 <= 8192B');
+  assert(noSplitValidSurrogatePair, '分片边界绝不拆断合法 Emoji 代理对');
+
+  // Exact boundary test: single chunk exactly at maxBodyBytes (8192 - 24 = 8168) vs +1 byte triggers split
+  const exactOneChunk = 'a'.repeat(8166); // 2 quotes + 8166 = 8168 bytes
+  assert(syncConfig.splitUtf8String(exactOneChunk, 8192).length === 1, '恰好压线 8168B（含引号）保持单分片');
+  const overByOne = 'a'.repeat(8167); // 2 quotes + 8167 = 8169 bytes
+  assert(syncConfig.splitUtf8String(overByOne, 8192).length === 2, '超出 8168B 1 字节立即切分为 2 片');
+
+  // Surrogate pair sitting right on boundary (8164 + 2 = 8166, +4 emoji = 8170 > 8168) must move intact to chunk 2
+  const emojiOnEdge = 'a'.repeat(8164) + '🚀' + 'b';
+  const edgeEmojiChunks = syncConfig.splitUtf8String(emojiOnEdge, 8192);
+  assert(
+    edgeEmojiChunks.length === 2 && edgeEmojiChunks[0].length === 8164 && edgeEmojiChunks[1] === '🚀b',
+    '压线 Emoji 代理对完整移入下一分片不被拆断'
+  );
+
+  // Full roundtrip with heavy quotes/backslashes/control chars/Chinese/Emoji through strict 8192B sync storage
+  const trickyRules = [];
+  for (let i = 0; i < 90; i++) {
+    trickyRules.push({
+      id: `tricky-${i}`,
+      source: '公众号',
+      author: `作者"${i}"\\斜杠🚀`,
+      keywords: [`关键词\n换行\t制表_${i}`, `控制\x01\x1f字符"引号"_${i}`],
+      enabled: true
+    });
+  }
+  const trickyStore = createMemoryStorageArea({}, { enforceSyncQuota: true });
+  const trickyProvider = syncConfig.createChromeSyncProvider(trickyStore);
+  const trickySnap = syncConfig.buildConfigSnapshot({ theme: 'slate-night', watchRules: trickyRules }, { updatedAt: '2026-12-01T16:00:00.000Z' });
+  const trickyPushed = await trickyProvider.push(trickySnap);
+  const trickyPulled = await trickyProvider.pull();
+  assert(
+    trickyPushed.chunkCount > 1 && trickyPulled && trickyPulled.snapshot.settings.watchRules.length === 90 &&
+    trickyPulled.snapshot.settings.watchRules[45].author === '作者"45"\\斜杠🚀',
+    '高密度转义字符+控制字符+Emoji 多分片端到端写入与严格 8192B 配额还原一致'
+  );
+
+  console.log('\n[10. 分片级 sync.onChanged 真实拉取应用与 flushPendingConfigSync TOCTOU 防护]');
+  const localInitialHash = syncConfig.computeSettingsHash({ theme: 'dark', watchRules: [] });
+  const chunkEnv = loadBackgroundWithSync({
+    canonicalHistoryVersion: 1,
+    apiNormalizationVersion: 1,
+    historyRetentionVersion: 1,
+    theme: 'dark',
+    watchRules: [],
+    configSyncState: {
+      activeProvider: 'chrome-sync',
+      enabled: true,
+      lastSyncedHash: localInitialHash,
+      localUpdatedAt: '2026-12-01T10:00:00.000Z',
+      pendingPush: false
+    }
+  }, trickyStore._store);
+  assert(Boolean(chunkEnv.syncArea._store.aihot_cfg_chunk_1), '远端同步区存在多分片 key aihot_cfg_chunk_1');
+  chunkEnv.storageListeners.forEach(fn => fn({
+    aihot_cfg_chunk_1: { newValue: chunkEnv.syncArea._store.aihot_cfg_chunk_1 }
+  }, 'sync'));
+  let chunkApplied = false;
+  for (let i = 0; i < 40; i++) {
+    await new Promise(resolve => setTimeout(resolve, 10));
+    if (chunkEnv.localArea._store.theme === 'slate-night') {
+      chunkApplied = true;
+      break;
+    }
+  }
+  assert(
+    chunkApplied &&
+    Array.isArray(chunkEnv.localArea._store.watchRules) &&
+    chunkEnv.localArea._store.watchRules.length === 90 &&
+    chunkEnv.localArea._store.configSyncState.lastSyncedHash === trickyPushed.revision,
+    '仅触发 aihot_cfg_chunk_1 的 sync.onChanged 事件可真实拉取并完整应用远端多分片配置'
+  );
+
+  // TOCTOU race: concurrent remote sync updates local state while flushPendingConfigSync is pulling outside lock
+  const baseRemoteStore = createMemoryStorageArea({}, { enforceSyncQuota: true });
+  const basePushed = await syncConfig.createChromeSyncProvider(baseRemoteStore).push(syncConfig.buildConfigSnapshot({
+    theme: 'dark',
+    interval: 5
+  }, { updatedAt: '2026-12-01T12:00:00.000Z' }));
+  const toctouEnv = loadBackgroundWithSync({
+    canonicalHistoryVersion: 1,
+    apiNormalizationVersion: 1,
+    historyRetentionVersion: 1,
+    theme: 'green-dark',
+    interval: 15,
+    configSyncState: {
+      activeProvider: 'chrome-sync',
+      enabled: true,
+      lastSyncedHash: basePushed.revision,
+      localUpdatedAt: '2026-12-01T14:00:00.000Z',
+      pendingPush: true
+    }
+  }, baseRemoteStore._store);
+  const origSyncGet = toctouEnv.syncArea.get.bind(toctouEnv.syncArea);
+  let toctouInjected = false;
+  toctouEnv.syncArea.get = async (keys) => {
+    const res = await origSyncGet(keys);
+    if (!toctouInjected) {
+      toctouInjected = true;
+      // Simulate concurrent handleRemoteSyncChange committing newer remote config while pull() was outside lock.
+      toctouEnv.localArea._store.theme = 'chrome-dark';
+      toctouEnv.localArea._store.configSyncState = {
+        ...toctouEnv.localArea._store.configSyncState,
+        lastSyncedHash: 'fnv1a-concurrent-remote',
+        localUpdatedAt: '2026-12-01T15:00:00.000Z',
+        pendingPush: false
+      };
+    }
+    return res;
+  };
+  const syncSetsBefore = toctouEnv.syncArea.getSetCalls();
+  const toctouRes = await withTimeout(toctouEnv.bg.flushPendingConfigSyncForTest(), 2000, 'toctou flushPendingConfigSync');
+  assert(
+    toctouInjected &&
+    toctouRes && toctouRes.ok === true && toctouRes.skipped === true &&
+    toctouEnv.syncArea.getSetCalls() === syncSetsBefore &&
+    toctouEnv.localArea._store.theme === 'chrome-dark',
+    'flushPendingConfigSync 在 pull() 期间遭遇并发远端落地时复检跳过强推，不覆盖远端配置'
+  );
+
+  console.log('\n[11. 历史版本同步分片兼容校验 (v1.4.2 interval: 2 / 旧字体 / 损坏拦截)]');
+  const computeLegacyHash = (settingsObj) => {
+    const str = JSON.stringify({
+      enabled: settingsObj.enabled,
+      interval: settingsObj.interval,
+      feedMode: settingsObj.feedMode,
+      watchOnly: settingsObj.watchOnly,
+      historyDays: settingsObj.historyDays,
+      openPositionMode: settingsObj.openPositionMode,
+      theme: settingsObj.theme,
+      fontFamily: settingsObj.fontFamily,
+      fontSize: settingsObj.fontSize,
+      watchRules: (settingsObj.watchRules || []).map(rule => ({
+        id: rule.id || '',
+        source: rule.source || '',
+        author: rule.author || '',
+        keywords: Array.isArray(rule.keywords) ? rule.keywords : [],
+        enabled: rule.enabled !== false
+      }))
+    });
+    let hash = 0x811c9dc5;
+    for (let i = 0; i < str.length; i++) {
+      hash ^= str.charCodeAt(i);
+      hash = Math.imul(hash, 0x01000193);
+    }
+    return `fnv1a-${(hash >>> 0).toString(16).padStart(8, '0')}`;
+  };
+
+  const legacyV142Settings = {
+    enabled: true,
+    interval: 2,
+    feedMode: 'selected',
+    watchOnly: false,
+    historyDays: 3,
+    openPositionMode: 'unread',
+    theme: 'slate-night',
+    fontFamily: 'system',
+    fontSize: 'medium',
+    watchRules: [{ id: 'wr-1', source: '公众号', author: 'Alice', keywords: ['agent'], enabled: true }]
+  };
+  const legacyV142Hash = computeLegacyHash(legacyV142Settings);
+  const legacyV142Storage = createMemoryStorageArea({
+    [syncConfig.SYNC_META_KEY]: {
+      schemaVersion: 1,
+      updatedAt: '2026-12-08T10:00:00.000Z',
+      clientVersion: '1.4.2',
+      hash: legacyV142Hash,
+      chunkCount: 1
+    },
+    [`${syncConfig.SYNC_CHUNK_PREFIX}0`]: JSON.stringify(legacyV142Settings)
+  });
+  const legacyV142Pulled = await syncConfig.createChromeSyncProvider(legacyV142Storage).pull();
+  assert(
+    legacyV142Pulled &&
+    legacyV142Pulled.snapshot.settings.interval === 5 &&
+    legacyV142Pulled.snapshot.settings.theme === 'slate-night' &&
+    legacyV142Pulled.snapshot.settings.watchRules.length === 1 &&
+    legacyV142Pulled.snapshot.settings.watchRules[0].author === 'Alice' &&
+    legacyV142Pulled.revision === syncConfig.computeSettingsHash(legacyV142Pulled.snapshot.settings),
+    'v1.4.2 的 interval: 2 远端分片快照经 pull() 兼容还原并自动升级为 5 分钟，特关规则与外观完整保留'
+  );
+
+  const legacyAliasSettings = {
+    ...legacyV142Settings,
+    interval: 2,
+    fontFamily: 'noto-sans',
+    fontSize: 'default',
+    theme: 'light'
+  };
+  const legacyAliasHash = computeLegacyHash(legacyAliasSettings);
+  const legacyAliasAssembled = syncConfig.assembleSnapshotFromChunks({
+    schemaVersion: 1,
+    updatedAt: '2026-12-08T11:00:00.000Z',
+    clientVersion: '1.2.0',
+    hash: legacyAliasHash,
+    chunkCount: 1
+  }, {
+    aihot_cfg_chunk_0: JSON.stringify(legacyAliasSettings)
+  });
+  assert(
+    legacyAliasAssembled &&
+    legacyAliasAssembled.snapshot.settings.interval === 5 &&
+    legacyAliasAssembled.snapshot.settings.fontFamily === 'system' &&
+    legacyAliasAssembled.snapshot.settings.fontSize === 'medium' &&
+    legacyAliasAssembled.snapshot.settings.theme === 'dark',
+    '更早版本的 fontFamily/fontSize/theme 旧值分片快照同样兼容迁移'
+  );
+
+  const tamperedAssembled = syncConfig.assembleSnapshotFromChunks({
+    schemaVersion: 1,
+    updatedAt: '2026-12-08T12:00:00.000Z',
+    clientVersion: '1.4.2',
+    hash: 'fnv1a-0000bad0',
+    chunkCount: 1
+  }, {
+    aihot_cfg_chunk_0: JSON.stringify(legacyV142Settings)
+  });
+  assert(tamperedAssembled === null, '哈希同时不匹配归一化值与原始值的损坏分片仍被拒绝并返回 null');
 
   console.log(`\n总计: ${passed} 通过, ${failed} 失败`);
   if (failed > 0) process.exit(1);
